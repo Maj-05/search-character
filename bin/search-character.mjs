@@ -13,6 +13,7 @@ const HELP = `search-character — 二次元角色识别 / 通用搜图
   -t, --tags <tag1,tag2>          显式 Booru 标签（可重复，逗号分隔）
   -c, --candidate <名字|tag>      候选角色名或标准角色标签，单独做逐项核对
   -n, --numres <1-10>             SauceNAO 返回条数，默认 5
+  --mode <auto|source|character|deep>  自动、仅图源、仅认角色、深度
   -h, --help                      显示本帮助
 
 示例：
@@ -29,7 +30,7 @@ function fail(message) {
 }
 
 function parseArgs(argv) {
-  const options = { image: '', features: '', tags: [], candidate: '', numres: 5, help: false }
+  const options = { image: '', features: '', tags: [], candidate: '', numres: 5, mode: 'auto', help: false }
   const positionals = []
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -42,6 +43,7 @@ function parseArgs(argv) {
     else if (arg === '-f' || arg === '--features') options.features = next()
     else if (arg === '-c' || arg === '--candidate') options.candidate = next()
     else if (arg === '-n' || arg === '--numres') options.numres = Number(next())
+    else if (arg === '--mode') options.mode = next()
     else if (arg === '-t' || arg === '--tags') {
       const value = next()
       options.tags.push(...value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean))
@@ -62,6 +64,7 @@ function parseArgs(argv) {
   if (options.numres !== undefined) {
     if (!Number.isFinite(options.numres) || options.numres < 1 || options.numres > 10) fail('--numres 需要在 1 到 10 之间')
   }
+  if (!['auto', 'source', 'character', 'deep'].includes(options.mode)) fail('--mode 无效')
   return options
 }
 
@@ -82,6 +85,7 @@ try {
     tags: options.tags,
     candidate: options.candidate,
     numres: options.numres,
+    mode: options.mode,
   })
   console.log(result)
 } catch (error) {
