@@ -141,7 +141,7 @@ node --test
 
 ## Google Lens 免 Key 辅助、Google / Gemini 可选 API
 
-[Google Web Detection 与 Gemini 识图配置](./docs/google-search.md)：Lens 可直接使用正常网页（无需 Key），新工具协助核对浏览器得到的公开图源。可选独立 API CLI/DSH 需配置 Key；不影响默认搜图。
+[Google Web Detection 与 Gemini 识图配置](./docs/google-search.md)：Lens 可直接使用正常网页（无需 Key），新工具默认优先识别角色；有可靠角色参考即可结束，不强求原图或额外标签请求。内含小蓝 / DSH 接入步骤，必须由具备正常网页和文件上传能力的宿主实际执行 Lens 搜索。可选独立 API CLI/DSH 需配置 Key；不影响默认搜图。
 
 ## 许可
 

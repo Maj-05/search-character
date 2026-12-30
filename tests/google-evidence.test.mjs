@@ -107,3 +107,14 @@ test('DSH 三个工具分别注册，Google 入口要求明确图片和服务',a
   assert.deepEqual(defs[1].parameters.required,['image','provider'])
   assert.equal(defs[0].parameters.properties.provider,undefined)
 })
+
+test('DSH Lens 工具入口可直接返回角色候选，不需要原图或网络',async t=>{
+  const {apply}=await import('../index.js')
+  const defs=[]
+  apply({tools:{register:def=>defs.push(def)},effect:f=>f()})
+  const lens=defs.find(d=>d.name==='search_character_lens')
+  for(const p of ['goal','browserStatus','characterName','work','referenceUrl']) assert.ok(lens.parameters.properties[p])
+  t.mock.method(globalThis,'fetch',async()=>{throw Error('unexpected network')})
+  assert.match(await lens.execute({goal:'character'}),/尚未联网搜索或上传/)
+  assert.match(await lens.execute({browserStatus:'observed',characterName:'测试角色',work:'测试作品',referenceUrl:'https://example.org/demo'}),/原图出处：未确认/)
+})

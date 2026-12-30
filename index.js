@@ -59,13 +59,18 @@ export function apply(ctx) {
   }), 'search-character-google')
   ctx.effect(() => ctx.tools.register({
     name: 'search_character_lens',
-    description: 'Google Lens 免 Key 的正常网页辅助入口。无参数则生成浏览器操作指引；用户或受支持的浏览器完成搜图后可传真实来源页、匹配类型和候选做标签核对。此工具不抓取、不登录、不宣称已经搜图。',
+    description: '优先用于用户要求认二次元角色、截图或换装图。Google Lens 免 Key 网页辅助：先调用取操作计划，再用宿主支持的浏览器实际搜图；只需认角色时返回角色名、作品和公开角色资料即可，原图非必填，必要时再做标签核对。无浏览器则明确未搜索；不调用私有接口。',
     parameters: { type: 'object', additionalProperties: false, properties: {
-      sourceUrl: str('从 Lens 中点击进入的公开原始来源页；不要传 Google 搜索、中转或内部会话 URL'),
+      goal: {type:'string',enum:['character','source'],description:'默认 character，只认角色；source 才要求找原图'},
+      browserStatus: {type:'string',enum:['pending','observed','no_match','unavailable'],description:'实际网页搜索状态；默认 pending，不能在未搜时标 observed'},
+      characterName: str('Lens 实际观察到的角色名称，支持中文或其他语言'),
+      work: str('实际观察到的所属作品'),
+      referenceUrl: str('公开官方或可信角色资料链接，不能当作原图'),
+      sourceUrl: str('仅确认图源线索时填写真实公开页面；不要传 Google 搜索、中转或内部会话 URL'),
       matchType: { type: 'string', enum: ['exact','partial','similar','unknown'] },
       candidate: str('物料、原图或搜索提供的角色候选标签'),
       features: str('实际看见的特征'), tags: {type:'array',items:{type:'string'}},
-      verify: {type:'boolean',description:'是否用现有标签库核对角色，默认 true'},
+      verify: {type:'boolean',description:'额外标签核对；认角色模式默认 false，原图/旧调用方式仍默认保留旧核对行为'},
     } }, output: textOutput, execute: async (args) => searchCharacterLens(args),
   }), 'search-character-lens')
 }

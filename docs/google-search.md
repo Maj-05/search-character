@@ -2,11 +2,44 @@
 
 ## 不需要 API Key：Lens 辅助路线
 
-在能够正常使用 Google Lens 的浏览器中开 https://www.google.com/ ，点以图搜图图标上传用户明确授权的图片。按照实际返回的“完全匹配”与“视觉相似”分组，优先选择原作者或官方公开发布页；不采集 Google 会话 ID、Cookie 或私有内部接口，不对 Google 搜索页自动抓取。
+在能够正常使用 Google Lens 的浏览器中开 https://www.google.com/ ，点以图搜图图标上传用户明确授权的图片。按照实际返回的“完全匹配”与“视觉相似”分组，只认角色时优先看 AI 概览、视觉相似及官方角色资料；查原图时才优先选择原作者或官方公开发布页；不采集 Google 会话 ID、Cookie 或私有内部接口，不对 Google 搜索页自动抓取。
 
-本地免 Key 实测（2026-12-31）：使用《蔚蓝档案》动画官方公开角色正面立绘，保存为 `sample.png` 后通过网页文件选择上传。无需登录，即返回空崎日奈（Hina Sorasaki）的角色名及松竹官网同尺寸 1500×2000 PNG 对应条目。此为单例已知答案，不代表所有二创图的准确率。Gemini 网页图片上传要求登录，按用户选择不再测试。
+本地免 Key 实测（2026-12-31）：使用《蔚蓝档案》动画官方公开角色正面立绘，保存为 `sample.png` 后通过网页文件选择上传。无需登录，即返回空崎日奈（Hina Sorasaki）的角色名及松竹官网同尺寸 1500×2000 PNG 对应条目。扩展测试：对同一公开角色的普通头像及圣诞装二创，分别裁出角色图像、移除截图所有答案文本，Lens 两次识别为《赛马娘》机伶金花（Curren Bouquetd'or），并找到公开角色资料。圣诞图未确认原作者，不能视作找到了原图。这是少量案例，不代表所有二创图的准确率。Gemini 网页图片上传要求登录，现有 Lens 路线无需登录。
 
-新 DSH 工具 `search_character_lens` 无参数返回正常网页操作指引；已有公开来源页时传 `sourceUrl`、`matchType`（exact / partial / similar / unknown）、候选 `candidate` 与 `features`/`tags`，可独立核对角色；输出明确标注来源由调用者记录，并非工具抓取。CLI `node bin/search-character-lens.mjs` 同样返回指引，浏览器完成后使用 `--source <公开作品页> --match exact --candidate <角色标签> --features <可见特征>`。这不是自动后台 Google Lens API，不需要 Key，不读取图片或浏览器私有数据。
+### 小蓝 / DSH 接入步骤
+
+更新本 Host bundle，确保只注册一次，再重启 DSH。工具 `search_character_lens` 默认 `goal: "character"`：不要求原图链接，不需要 Key，也不需要每次再做 Safebooru 网络核验。
+
+1. 当用户发图问“这个角色是谁”，调用 `search_character_lens({"goal":"character"})` 获取明确流程。
+2. 如果宿主已具备**可正常访问网页、文件上传**的浏览器能力，用正常 Google 首页 Lens 图标上传本轮用户指定的图；复杂截图仅裁出目标角色。不要上传聊天界面、文本答案、其他无关个人信息。图片不写进仓库。
+3. 阅读真实网页返回的 AI 概览、视觉相似和角色名链接，打开一个官方或可信角色资料核对外观。确认后再次调用 `search_character_lens`，按如下结构填本次实际观察（示例仅展示字段）：
+
+```json
+{
+  "goal": "character",
+  "browserStatus": "observed",
+  "characterName": "机伶金花（Curren Bouquetd'or）",
+  "work": "赛马娘 Pretty Derby",
+  "features": "马耳、棕色双辫、白色挑染",
+  "referenceUrl": "https://gametora.com/umamusume/characters/curren-bouquetdor"
+}
+```
+
+4. 如果用户只需要角色身份，可直接给简洁中文名称、作品、关键证据与公开参考链接，无需等待原图，也无需反复调用标签库。证据相互矛盾时才传 `candidate`（标准标签）和 `verify: true` 做独立核对。若用户需要原图，设置 `goal: "source"`，补真实 `sourceUrl`、`matchType`；区分相似图、完全匹配及真正原作者。
+5. 如果小蓝所在宿主没有正常浏览器、网页拒绝访问或需要登录/验证，提交 `browserStatus: "unavailable"`，明确未完成而不是猜测已搜到；真正检索但无可靠线索用 `no_match`。按需要退回已有 `search_character`。
+
+本工具**不是自动后台 Google Lens API**，不调用未公开接口、不抓取搜索页、不部署浏览器控制通道、也不读账号密码。具备浏览器的调用者才可接续上述真实搜索；不能在仅安装此包后宣称自动搜图可用。未在小蓝实际 DSH 宿主加载验证。
+
+### 命令行
+
+```bash
+node bin/search-character-lens.mjs --goal character
+node bin/search-character-lens.mjs --goal character --status observed \
+  --name "机伶金花" --work "赛马娘" \
+  --reference "https://gametora.com/umamusume/characters/curren-bouquetdor"
+```
+
+第二条只整理调用者的实际浏览器观察，不发网络请求，不代表 CLI 已自行搜图。旧的 `--source`、`--match`、`--candidate`、`--features` 与 `--no-verify` 仍兼容；新字符识别模式用 `--verify` 显式开启额外标签核验。
 
 ## 可选正式 API（需要 Key）
 
@@ -35,4 +68,4 @@ DSH 工具 `search_character_google` 同样要求明确 `image` 与 `provider`�
 - [Gemini 图像理解](https://ai.google.dev/gemini-api/docs/image-understanding)
 - [Gemini 模型列表](https://ai.google.dev/gemini-api/docs/models)
 
-本次实现使用合成测试夹具，不使用真实 Key 或真实图片。Google Lens 网页和 Cloud Vision Web Detection 不同，不能保证匹配速度、覆盖率与 Gemini 网页产品相同。
+接口实现的自动化测试使用合成夹具，不使用真实 Key 或上传真实图片；上述 Lens 浏览器案例是独立手动实测。Google Lens 网页和 Cloud Vision Web Detection 不同，不能保证匹配速度、覆盖率与 Gemini 网页产品相同。
