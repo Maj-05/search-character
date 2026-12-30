@@ -186,3 +186,51 @@ test('Safebooru 限流后同一请求立即熔断，最多当前并发批发出'
   assert.ok(calls <= 4)
   assert.match(out, /未能核验标签/)
 })
+
+test('标签接口偶发 404 会重试，不误标成未收录', async (t) => {
+  let tagCalls = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(url)
+    if (u.searchParams.get('s') === 'tag') {
+      tagCalls++
+      if (tagCalls === 1) return new Response('', { status: 404 })
+      return new Response('<tags><tag name="retry_tag_404" type="0" count="10"/></tags>')
+    }
+    return new Response(JSON.stringify([{ id: 1, tags: 'retry_tag_404' }]))
+  })
+  const out = await searchCharacter({ tags: ['retry_tag_404'], mode: 'character' })
+  assert.equal(tagCalls, 2)
+  assert.match(out, /【特征标签】retry_tag_404/)
+  assert.doesNotMatch(out, /标签库未收录/)
+})
+
+test('候选作品接口偶发 404 会重试，不把真实候选当成 0 样本失败', async (t) => {
+  let candidatePostsCalls = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(url)
+    if (u.searchParams.get('s') === 'tag') {
+      const name = u.searchParams.get('name')
+      return new Response(`<tags><tag name="${name}" type="${name === 'retry_char_404' ? 4 : 0}" count="50"/></tags>`)
+    }
+    const tags = u.searchParams.get('tags') || ''
+    if (tags === 'retry_char_404') {
+      candidatePostsCalls++
+      if (candidatePostsCalls === 1) return new Response('', { status: 404 })
+      return new Response(JSON.stringify(Array.from({ length: 12 }, (_, i) => ({
+        id: i + 1, tags: 'retry_char_404 white_hair blue_eyes',
+      }))))
+    }
+    return new Response(JSON.stringify([
+      { id: 1, tags: 'white_hair blue_eyes' },
+      { id: 2, tags: 'white_hair blue_eyes' },
+      { id: 3, tags: 'white_hair blue_eyes' },
+    ]))
+  })
+  const out = await searchCharacter({
+    tags: ['white_hair', 'blue_eyes'], candidate: 'retry_char_404', mode: 'character',
+  })
+  assert.equal(candidatePostsCalls, 2)
+  assert.match(out, /首选候选：`retry_char_404`/)
+  assert.match(out, /样本 12 张角色图/)
+  assert.doesNotMatch(out, /核对失败/)
+})

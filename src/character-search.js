@@ -340,14 +340,21 @@ async function safeTagInfo(rawTag) {
       xml = await fetchText(`${SAFE_API}?page=dapi&s=tag&q=index&name=${encodeURIComponent(tag)}`, {}, 5000)
       break
     } catch (error) {
-      if (/HTTP 404/.test(error?.message || '')) {
-        const miss = { exists: false, name: tag }
-        tagInfoCache.set(tag, miss)
-        return miss
+      const message = error?.message || ''
+      if (/HTTP 404/.test(message)) {
+        // Safebooru also answers 404 when the tag endpoint is briefly throttled.
+        // Only treat it as "missing" after the same retry budget as the old path.
+        if (attempt >= 2) {
+          const miss = { exists: false, name: tag }
+          tagInfoCache.set(tag, miss)
+          return miss
+        }
+      } else if (attempt >= 1 || !/^HTTP 5\d\d$/.test(message)) {
+        // 403/429 already opened the per-request circuit breaker; do not retry.
+        throw error
       }
-      if (attempt >= 1 || !/^HTTP 5\d\d$/.test(error?.message || '')) throw error
       assertActive()
-      await new Promise((resolve) => setTimeout(resolve, 150))
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
     }
   }
   const el = xml.match(/<tag\b[^>]*>/i)
@@ -389,7 +396,28 @@ async function safePosts(rawTags, limit = 100) {
   if (cached !== undefined) return cached
   const url = `${SAFE_API}?page=dapi&s=post&q=index&json=1&limit=${Math.min(100, Math.max(1, limit))}`
     + `&tags=${tags.map(encodeURIComponent).join('+')}`
-  const text = await fetchText(url, {}, 7000)
+  let text
+  for (let attempt = 0; ; attempt++) {
+    try {
+      text = await fetchText(url, {}, 7000)
+      break
+    } catch (error) {
+      const message = error?.message || ''
+      // A transient 404 from a throttled post index used to surface as
+      // "样本 0 张 / HTTP 404"; retry before failing the whole candidate.
+      if (/HTTP 404/.test(message) && attempt < 2) {
+        assertActive()
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
+        continue
+      }
+      if (/^HTTP 5\d\d$/.test(message) && attempt < 1) {
+        assertActive()
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        continue
+      }
+      throw error
+    }
+  }
   const trimmed = text.trim()
   if (!trimmed) return []
   if (trimmed.startsWith('<')) throw new Error('Safebooru 返回了验证页或错误页')
