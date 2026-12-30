@@ -5,8 +5,9 @@
  *   import { searchCharacter } from 'search-character'
  */
 import { searchCharacter } from './src/character-search.js'
+import { searchCharacterGoogle } from './src/google-evidence.js'
 
-export { searchCharacter }
+export { searchCharacter, searchCharacterGoogle }
 
 export const name = 'search-character'
 export const inject = ['tools']
@@ -44,4 +45,15 @@ export function apply(ctx) {
     execute: async (args) => searchCharacter(args),
   }
   ctx.effect(() => ctx.tools.register(def), 'search-character')
+  ctx.effect(() => ctx.tools.register({
+    name: 'search_character_google',
+    description: '用户明确允许将图片发给 Google 时调用。Google Vision 搜索原图来源线索，Gemini 阅读图片提名角色，Safebooru 核对标签。需要对应环境变量，可能计费；不要自动对所有群图片调用。',
+    parameters: { type: 'object', required: ['image','provider'], additionalProperties: false, properties: {
+      image: str('用户指定、允许外传检索的图片或附件路径'),
+      provider: { type: 'string', enum: ['vision','gemini','both'], description: 'vision 仅Google图像匹配；gemini 仅角色识别；both 并行' },
+      verify: { type: 'boolean', description: 'Gemini给出标签后进行Safebooru核对，默认true' },
+    } },
+    output: textOutput,
+    execute: async (args) => searchCharacterGoogle(args),
+  }), 'search-character-google')
 }

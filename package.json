@@ -7,10 +7,12 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
-    "./search": "./src/character-search.js"
+    "./search": "./src/character-search.js",
+    "./google": "./src/google-evidence.js"
   },
   "bin": {
-    "search-character": "./bin/search-character.mjs"
+    "search-character": "./bin/search-character.mjs",
+    "search-character-google": "./bin/search-character-google.mjs"
   },
   "files": [
     "index.js",
@@ -18,7 +20,8 @@
     "src",
     "bin",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs"
   ],
   "scripts": {
     "test": "node --test",
