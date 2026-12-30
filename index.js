@@ -6,8 +6,9 @@
  */
 import { searchCharacter } from './src/character-search.js'
 import { searchCharacterGoogle } from './src/google-evidence.js'
+import { searchCharacterLens } from './src/lens-assist.js'
 
-export { searchCharacter, searchCharacterGoogle }
+export { searchCharacter, searchCharacterGoogle, searchCharacterLens }
 
 export const name = 'search-character'
 export const inject = ['tools']
@@ -56,4 +57,15 @@ export function apply(ctx) {
     output: textOutput,
     execute: async (args) => searchCharacterGoogle(args),
   }), 'search-character-google')
+  ctx.effect(() => ctx.tools.register({
+    name: 'search_character_lens',
+    description: 'Google Lens 免 Key 的正常网页辅助入口。无参数则生成浏览器操作指引；用户或受支持的浏览器完成搜图后可传真实来源页、匹配类型和候选做标签核对。此工具不抓取、不登录、不宣称已经搜图。',
+    parameters: { type: 'object', additionalProperties: false, properties: {
+      sourceUrl: str('从 Lens 中点击进入的公开原始来源页；不要传 Google 搜索、中转或内部会话 URL'),
+      matchType: { type: 'string', enum: ['exact','partial','similar','unknown'] },
+      candidate: str('物料、原图或搜索提供的角色候选标签'),
+      features: str('实际看见的特征'), tags: {type:'array',items:{type:'string'}},
+      verify: {type:'boolean',description:'是否用现有标签库核对角色，默认 true'},
+    } }, output: textOutput, execute: async (args) => searchCharacterLens(args),
+  }), 'search-character-lens')
 }

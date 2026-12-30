@@ -139,9 +139,9 @@ node --test
 
 测试覆盖中文特征映射、软/硬特征归类、查询分层、宽松组合与 SauceNAO HTML 解析；不联网。
 
-## Google / Gemini 可选入口
+## Google Lens 免 Key 辅助、Google / Gemini 可选 API
 
-[Google Web Detection 与 Gemini 识图配置](./docs/google-search.md)：独立 CLI 和 DSH 工具，明确选择后才向 Google 发送图片，不影响默认搜图。
+[Google Web Detection 与 Gemini 识图配置](./docs/google-search.md)：Lens 可直接使用正常网页（无需 Key），新工具协助核对浏览器得到的公开图源。可选独立 API CLI/DSH 需配置 Key；不影响默认搜图。
 
 ## 许可
 

@@ -99,11 +99,11 @@ test('Gemini提供特征，原有标签库独立核对；Google 429 不重试且
 })
 
 
-test('DSH 两个工具分别注册，Google 入口要求明确图片和服务',async()=>{
+test('DSH 三个工具分别注册，Google 入口要求明确图片和服务',async()=>{
   const {apply}=await import('../index.js')
   const defs=[]
   apply({tools:{register:def=>defs.push(def)},effect:f=>f()})
-  assert.deepEqual(defs.map(d=>d.name),['search_character','search_character_google'])
+  assert.deepEqual(defs.map(d=>d.name),['search_character','search_character_google','search_character_lens'])
   assert.deepEqual(defs[1].parameters.required,['image','provider'])
   assert.equal(defs[0].parameters.properties.provider,undefined)
 })

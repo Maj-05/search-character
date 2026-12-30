@@ -8,11 +8,13 @@
   "exports": {
     ".": "./index.js",
     "./search": "./src/character-search.js",
-    "./google": "./src/google-evidence.js"
+    "./google": "./src/google-evidence.js",
+    "./lens": "./src/lens-assist.js"
   },
   "bin": {
     "search-character": "./bin/search-character.mjs",
-    "search-character-google": "./bin/search-character-google.mjs"
+    "search-character-google": "./bin/search-character-google.mjs",
+    "search-character-lens": "./bin/search-character-lens.mjs"
   },
   "files": [
     "index.js",

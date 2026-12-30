@@ -1,4 +1,14 @@
-# Google 可选图像检索 / Gemini 识图
+# Google Lens 网页辅助（默认推荐免 Key）与可选 Google/Gemini API
+
+## 不需要 API Key：Lens 辅助路线
+
+在能够正常使用 Google Lens 的浏览器中开 https://www.google.com/ ，点以图搜图图标上传用户明确授权的图片。按照实际返回的“完全匹配”与“视觉相似”分组，优先选择原作者或官方公开发布页；不采集 Google 会话 ID、Cookie 或私有内部接口，不对 Google 搜索页自动抓取。
+
+本地免 Key 实测（2026-12-31）：使用《蔚蓝档案》动画官方公开角色正面立绘，保存为 `sample.png` 后通过网页文件选择上传。无需登录，即返回空崎日奈（Hina Sorasaki）的角色名及松竹官网同尺寸 1500×2000 PNG 对应条目。此为单例已知答案，不代表所有二创图的准确率。Gemini 网页图片上传要求登录，按用户选择不再测试。
+
+新 DSH 工具 `search_character_lens` 无参数返回正常网页操作指引；已有公开来源页时传 `sourceUrl`、`matchType`（exact / partial / similar / unknown）、候选 `candidate` 与 `features`/`tags`，可独立核对角色；输出明确标注来源由调用者记录，并非工具抓取。CLI `node bin/search-character-lens.mjs` 同样返回指引，浏览器完成后使用 `--source <公开作品页> --match exact --candidate <角色标签> --features <可见特征>`。这不是自动后台 Google Lens API，不需要 Key，不读取图片或浏览器私有数据。
+
+## 可选正式 API（需要 Key）
 
 这是 Search Character 的独立可选入口，不修改默认 `search_character`，不自动向新增服务上传普通 QQ 群图，不启用网页抓取或非官方 Lens 接口。只有明确选择要发送给哪个 Google 服务的图片，且已配置对应 Key 时才执行。两种官方 API 可能计费，启用前请查看各自计费与数据处理条款。
 
