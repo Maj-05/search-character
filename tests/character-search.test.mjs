@@ -5,6 +5,9 @@ import {
   buildTiers,
   extractFeatureTags,
   parseSauceHtml,
+  parseSauceJson,
+  strongSourceLead,
+  searchCharacter,
 } from '../src/character-search.js'
 
 test('中文固定特征映射为 Booru 标签，换装项保留为软特征', () => {
@@ -78,4 +81,108 @@ test('SauceNAO HTML 解析：分数、标题、内容与来源链接', () => {
   assert.deepEqual(parsed.results[0].links, ['https://www.pixiv.net/artworks/123'])
   assert.equal(parsed.results[1].score, 41.2)
   assert.equal(parsed.results[1].title, 'Wrong low match')
+})
+
+
+test('区分 Pixiv 高分来源线索与镜像，不把中分当作原图', () => {
+  const payload = { results: [
+    { header: { similarity: '96.5' }, data: { title: 'Sample', ext_urls: ['https://www.pixiv.net/artworks/123'], member_name: 'artist' } },
+    { header: { similarity: '99' }, data: { ext_urls: ['https://example.org/mirror'] } },
+  ] }
+  const parsed = parseSauceJson(payload)
+  assert.equal(parsed.top, 99)
+  assert.equal(strongSourceLead({ ok: true, ...parsed }), true)
+  assert.equal(strongSourceLead({ ok: true, results: [parsed.results[0]] }), false)
+  assert.equal(strongSourceLead({ ok: true, results: [{score: 89, links: ['https://www.pixiv.net/artworks/123']}] }), false)
+})
+
+test('auto 高相似来源提前返回，重复图不再上传；source 不查标签', async (t) => {
+  const prior = process.env.SAUCENAO_API_KEY
+  delete process.env.SAUCENAO_API_KEY
+  t.after(() => { if (prior !== undefined) process.env.SAUCENAO_API_KEY = prior })
+  const calls = []
+  const html = '<div class="result"><table class="resulttable"></table><div class="resultsimilarityinfo">95.1%</div><div class="resulttitle">Test artwork</div><div class="resultcontentcolumn"><a href="https://www.pixiv.net/artworks/123">Pixiv</a></div></div>'
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(String(url))
+    assert.match(String(url), /saucenao/)
+    return new Response(html)
+  })
+  const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'
+  const one = await searchCharacter({ image })
+  assert.match(one, /高相似 Pixiv/)
+  const two = await searchCharacter({ image, features: '白发蓝眼', mode: 'source' })
+  assert.match(two, /仅查询原图来源线索/)
+  assert.equal(calls.length, 1)
+})
+
+test('429 标签失败不重试，标记未核验而非不存在', async (t) => {
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return new Response('', { status: 429 }) })
+  const out = await searchCharacter({ tags: ['unique_timeout_test_tag'], mode: 'character' })
+  assert.equal(calls, 1)
+  assert.match(out, /未能核验标签：unique_timeout_test_tag/)
+})
+
+test('角色模式跳过图搜并有限并发核对五名，严格标签优先', async (t) => {
+  const candidates = ['candidate_a_(work)', 'candidate_b_(work)', 'candidate_c_(work)', 'candidate_d_(work)', 'candidate_e_(work)']
+  let active = 0, peak = 0, verified = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(url)
+    assert.equal(u.hostname, 'safebooru.org')
+    if (u.searchParams.get('s') === 'tag') {
+      const tag = u.searchParams.get('name')
+      const type = candidates.includes(tag) ? 4 : 0
+      return new Response('<tags><tag name="' + tag + '" type="' + type + '" count="100"/></tags>')
+    }
+    const tags = u.searchParams.get('tags')
+    if (!candidates.includes(tags)) return new Response(JSON.stringify(candidates.map((tag, i) => ({ id: i + 1, tags: tag + ' black_hair red_eyes cat_ears' }))))
+    verified++
+    active++; peak = Math.max(peak, active)
+    await new Promise(resolve => setTimeout(resolve, 8))
+    active--
+    const features = tags === candidates[4] ? 'black_hair red_eyes cat_ears' : 'black_hair'
+    return new Response(JSON.stringify(Array.from({ length: 20 }, () => ({ tags: tags + ' ' + features }))))
+  })
+  const out = await searchCharacter({ image: 'not-needed', tags: ['black_hair','red_eyes','cat_ears'], mode: 'character' })
+  assert.equal(verified, 5)
+  assert.equal(peak, 3)
+  assert.match(out, /首选候选：`candidate_e_\(work\)`/)
+})
+
+
+test('全局预算取消在途请求并保留未核验提示', async (t) => {
+  let stopped = false
+  t.mock.method(globalThis, 'fetch', async (_url, options) => new Promise((_resolve, reject) => {
+    options.signal.addEventListener('abort', () => { stopped = true; reject(options.signal.reason) }, { once: true })
+  }))
+  const out = await searchCharacter({ tags: ['budget_unique_tag'], mode: 'character', budgetMs: 25 })
+  assert.equal(stopped, true)
+  assert.match(out, /全局检索时间预算/)
+  assert.match(out, /未能核验标签：budget_unique_tag/)
+})
+
+test('API Key 模式解析结构化返回，服务拒绝不重试匿名通道', async (t) => {
+  const prior = process.env.SAUCENAO_API_KEY
+  process.env.SAUCENAO_API_KEY = 'synthetic-test-only'
+  t.after(() => { if (prior !== undefined) process.env.SAUCENAO_API_KEY = prior; else delete process.env.SAUCENAO_API_KEY })
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    calls++
+    assert.equal(opts.body.get('output_type'), '2')
+    assert.equal(opts.body.get('api_key'), 'synthetic-test-only')
+    return new Response(JSON.stringify({ header: {status: -1, message: 'limited'} }))
+  })
+  const out = await searchCharacter({ image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC', mode: 'source' })
+  assert.equal(calls, 1)
+  assert.match(out, /API 拒绝请求或额度不足/)
+  assert.doesNotMatch(out, /synthetic-test-only/)
+})
+
+
+test('Safebooru 限流后同一请求立即熔断，最多当前并发批发出', async (t) => {
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return new Response('', { status: 429 }) })
+  const out = await searchCharacter({ tags: Array.from({length: 12}, (_, i) => 'rate_limit_case_' + i), mode: 'character' })
+  assert.ok(calls <= 4)
+  assert.match(out, /未能核验标签/)
 })

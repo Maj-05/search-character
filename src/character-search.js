@@ -13,6 +13,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash } from 'node:crypto'
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const SAFE_API = 'https://safebooru.org/index.php'
@@ -22,31 +24,60 @@ const MAX_IMAGE_BYTES = 15 * 1024 * 1024
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const WORKSPACE = path.join(DSH_HOME, 'fish-soul', 'workspace')
 const ATTACHMENT_ROOT = path.join(DSH_HOME, 'attachments', 'v1', 'objects')
+const requestScope = new AsyncLocalStorage()
+const DEFAULT_BUDGET_MS = 20000
+const DEEP_BUDGET_MS = 30000
+
+function scopeSignal(timeoutMs) {
+  const deadline = requestScope.getStore()?.signal
+  const timeout = AbortSignal.timeout(timeoutMs)
+  return deadline ? AbortSignal.any([deadline, timeout]) : timeout
+}
+function assertActive() { requestScope.getStore()?.signal.throwIfAborted() }
+
+// Cache metadata and hashes, never uploaded image bytes; bound memory and age.
+class TtlCache {
+  constructor(max, ttl) { this.max = max; this.ttl = ttl; this.entries = new Map() }
+  get(key) {
+    const entry = this.entries.get(key)
+    if (!entry || entry.expires <= Date.now()) { this.entries.delete(key); return undefined }
+    this.entries.delete(key); this.entries.set(key, entry)
+    return entry.value
+  }
+  set(key, value) {
+    this.entries.delete(key)
+    this.entries.set(key, { value, expires: Date.now() + this.ttl })
+    while (this.entries.size > this.max) this.entries.delete(this.entries.keys().next().value)
+  }
+}
+const sauceCache = new TtlCache(128, 10 * 60 * 1000)
 
 // ── tiny network helpers ───────────────────────────────────────────────────
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  assertActive()
+  const ctx = requestScope.getStore()
+  const host = new URL(url).hostname
+  if (ctx?.blockedHosts.has(host)) throw new Error('服务限流或拒绝，已停止该通道')
+  const signal = scopeSignal(timeoutMs)
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       ...options,
-      signal: controller.signal,
+      signal,
       headers: { 'User-Agent': UA, ...(options.headers || {}) },
     })
+    if ([403, 429].includes(res.status)) ctx?.blockedHosts.add(host)
+    return res
   } catch (error) {
-    if (error?.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`)
+    if (signal.aborted) throw new Error('请求超时或已取消')
     throw error
-  } finally {
-    clearTimeout(timer)
   }
 }
 
-async function fetchText(url, options = {}, timeoutMs = 20000) {
+async function fetchText(url, options = {}, timeoutMs = 8000) {
   const res = await fetchWithTimeout(url, options, timeoutMs)
-  const text = await res.text()
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return text
+  return await res.text()
 }
 
 async function mapLimit(items, limit, fn) {
@@ -125,7 +156,7 @@ async function loadImage(input) {
   }
 
   if (/^https?:\/\//i.test(raw)) {
-    const res = await fetchWithTimeout(raw, { headers: { Accept: 'image/*,*/*;q=0.8' } }, 30000)
+    const res = await fetchWithTimeout(raw, { headers: { Accept: 'image/*,*/*;q=0.8' } }, 8000)
     if (!res.ok) throw new Error(`下载图片失败：HTTP ${res.status}`)
     const buffer = Buffer.from(await res.arrayBuffer())
     if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) throw new Error('图片为空或超过 15MB')
@@ -193,34 +224,70 @@ export function parseSauceHtml(html) {
   return { results, top: results[0]?.score ?? 0 }
 }
 
+export function parseSauceJson(payload) {
+  const results = (Array.isArray(payload?.results) ? payload.results : []).map(({ header, data }) => {
+    const d = data || {}
+    const links = (Array.isArray(d.ext_urls) ? d.ext_urls : []).filter((url) => typeof url === 'string' && /^https?:\/\//i.test(url))
+    const parts = [d.title, d.source, d.characters, d.creator, d.member_name, d.author_name].flat().filter(Boolean)
+    return { score: Number(header?.similarity) || 0, title: String(d.title || d.source || header?.index_name || ''), content: parts.join(' / '), links: [...new Set(links)].slice(0, 5) }
+  }).sort((a, b) => b.score - a.score)
+  return { results, top: results[0]?.score ?? 0 }
+}
+
+// An artwork page is a useful source lead, not proof of a particular character.
+export function strongSourceLead(sauce) {
+  return Boolean(sauce?.ok && sauce.results?.some((r) => r.score >= 90 && r.links?.some((link) => {
+    try {
+      const u = new URL(link)
+      return (u.hostname === 'www.pixiv.net' || u.hostname === 'pixiv.net') && /\/artworks\/\d+\/?$/.test(u.pathname)
+    } catch { return false }
+  })))
+}
+
 export async function searchSauceNao({ image, numres = 5 } = {}) {
   let loaded
-  try {
-    loaded = await loadImage(image)
-  } catch (error) {
-    return { ok: false, error: error?.message || String(error) }
-  }
+  try { loaded = await loadImage(image) }
+  catch (error) { return { ok: false, error: error?.message || String(error) } }
+  const maxResults = Math.min(10, Math.max(1, Math.floor(Number(numres) || 5)))
+  const apiKey = process.env.SAUCENAO_API_KEY?.trim()
+  const hash = createHash('sha256').update(loaded.buffer).digest('hex')
+  const key = [hash, maxResults, apiKey ? 'json:' + createHash('sha256').update(apiKey).digest('hex') : 'html'].join('|')
+  const cached = sauceCache.get(key)
+  if (cached) return cached
   const form = new FormData()
   form.append('file', new Blob([loaded.buffer], { type: loaded.mime }), loaded.filename)
   form.append('db', '999')
-  form.append('numres', String(Math.min(10, Math.max(1, Number(numres) || 5))))
-  let html
+  form.append('numres', String(maxResults))
+  if (apiKey) {
+    form.append('api_key', apiKey)
+    form.append('output_type', '2')
+  }
   try {
-    html = await fetchText(SAUCE_URL, { method: 'POST', body: form }, 45000)
+    const body = await fetchText(SAUCE_URL, { method: 'POST', body: form }, 10000)
+    let result
+    if (apiKey) {
+      let payload
+      try { payload = JSON.parse(body) } catch { return { ok: false, error: 'SauceNAO API 返回异常格式' } }
+      if (Number(payload?.header?.status) < 0) return { ok: false, error: 'SauceNAO API 拒绝请求或额度不足' }
+      if (!Array.isArray(payload?.results)) return { ok: false, error: 'SauceNAO API 缺少结果字段' }
+      result = { ok: true, ...parseSauceJson(payload) }
+    } else {
+      if (!/Sauce Found\?/i.test(body) && !/class="resulttable"/i.test(body)) {
+        return { ok: false, error: /cloudflare|challenge/i.test(body) ? 'SauceNAO 触发了人机验证' : 'SauceNAO 返回了异常页面' }
+      }
+      result = { ok: true, ...parseSauceHtml(body) }
+    }
+    sauceCache.set(key, result)
+    return result
   } catch (error) {
     return { ok: false, error: error?.message || String(error) }
   }
-  if (!/Sauce Found\?/i.test(html) && !/class="resulttable"/i.test(html)) {
-    if (/cloudflare|challenge/i.test(html)) return { ok: false, error: 'SauceNAO 触发了人机验证' }
-    return { ok: false, error: 'SauceNAO 返回了异常页面' }
-  }
-  return { ok: true, ...parseSauceHtml(html) }
 }
 
 function renderSauce(sauce) {
   const lines = ['【图搜｜SauceNAO 通用反查】']
   if (!sauce) {
-    lines.push('未传 image，跳过图搜。')
+    lines.push('未执行图搜（未传图片或角色专用模式）。')
     return lines
   }
   if (!sauce.ok) {
@@ -228,7 +295,7 @@ function renderSauce(sauce) {
     return lines
   }
   const top = Number(sauce.top || 0)
-  if (top >= 60) lines.push(`最高匹配 ${top.toFixed(1)}%（强命中）`)
+  if (top >= 60) lines.push(`最高匹配 ${top.toFixed(1)}%（图源线索，需核对原作；非角色置信度）`)
   else if (top >= 50) lines.push(`最高匹配 ${top.toFixed(1)}%（近似命中，需核对标题/人物/画风）`)
   else lines.push(`最高匹配 ${top.toFixed(1)}%（低于 50%，按误配忽略；无可靠图搜命中）`)
 
@@ -249,8 +316,8 @@ function renderSauce(sauce) {
 
 // ── Safebooru tag database ─────────────────────────────────────────────────
 
-const tagInfoCache = new Map()
-const postCache = new Map()
+const tagInfoCache = new TtlCache(2048, 24 * 60 * 60 * 1000)
+const postCache = new TtlCache(256, 30 * 60 * 1000)
 
 function decodeXml(value) {
   return String(value)
@@ -264,20 +331,23 @@ function decodeXml(value) {
 async function safeTagInfo(rawTag) {
   const tag = String(rawTag ?? '').trim().toLowerCase()
   if (!tag) return { exists: false, name: '' }
-  if (tagInfoCache.has(tag)) return tagInfoCache.get(tag)
+  assertActive()
+  const cached = tagInfoCache.get(tag)
+  if (cached !== undefined) return cached
   let xml
   for (let attempt = 0; ; attempt++) {
     try {
-      xml = await fetchText(`${SAFE_API}?page=dapi&s=tag&q=index&name=${encodeURIComponent(tag)}`, {}, 15000)
+      xml = await fetchText(`${SAFE_API}?page=dapi&s=tag&q=index&name=${encodeURIComponent(tag)}`, {}, 5000)
       break
     } catch (error) {
-      if (/HTTP 404/.test(error?.message || '') && attempt >= 2) {
+      if (/HTTP 404/.test(error?.message || '')) {
         const miss = { exists: false, name: tag }
         tagInfoCache.set(tag, miss)
         return miss
       }
-      if (attempt >= 2) throw error
-      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
+      if (attempt >= 1 || !/^HTTP 5\d\d$/.test(error?.message || '')) throw error
+      assertActive()
+      await new Promise((resolve) => setTimeout(resolve, 150))
     }
   }
   const el = xml.match(/<tag\b[^>]*>/i)
@@ -299,7 +369,7 @@ async function safeTagInfo(rawTag) {
 }
 
 async function safeAutocomplete(query) {
-  const text = await fetchText(`${SAFE_AUTOCOMPLETE}?q=${encodeURIComponent(query)}`, {}, 12000)
+  const text = await fetchText(`${SAFE_AUTOCOMPLETE}?q=${encodeURIComponent(query)}`, {}, 5000)
   try {
     const arr = JSON.parse(text)
     return Array.isArray(arr) ? arr.map((item) => ({ label: String(item.label || ''), value: String(item.value || '') })) : []
@@ -313,11 +383,13 @@ async function safePosts(rawTags, limit = 100) {
     .map((t) => String(t ?? '').trim().toLowerCase().replace(/\s+/g, '_'))
     .filter(Boolean))]
   if (!tags.length) return []
-  const key = tags.join('+') + '|' + limit
-  if (postCache.has(key)) return postCache.get(key)
+  assertActive()
+  const key = [...tags].sort().join('+') + '|' + limit
+  const cached = postCache.get(key)
+  if (cached !== undefined) return cached
   const url = `${SAFE_API}?page=dapi&s=post&q=index&json=1&limit=${Math.min(100, Math.max(1, limit))}`
     + `&tags=${tags.map(encodeURIComponent).join('+')}`
-  const text = await fetchText(url, {}, 30000)
+  const text = await fetchText(url, {}, 7000)
   const trimmed = text.trim()
   if (!trimmed) return []
   if (trimmed.startsWith('<')) throw new Error('Safebooru 返回了验证页或错误页')
@@ -548,6 +620,7 @@ function pruneRedundant(tags) {
   for (const [generic, list] of Object.entries(specific)) {
     if (out.includes(generic) && list.some((t) => out.includes(t))) out = out.filter((t) => t !== generic)
   }
+  if (out.includes('twintails')) out = out.filter((t) => t !== 'ponytail')
   if (out.includes('black_horns') && (out.includes('demon_horns') || out.includes('dragon_horns'))) {
     out = out.filter((t) => t !== 'black_horns')
   }
@@ -619,14 +692,14 @@ function aggregateTags(posts) {
   return freq
 }
 
-async function discoverTagCandidates(posts, resolvedSet) {
+async function discoverTagCandidates(posts, resolvedSet, deep = false) {
   const freq = aggregateTags(posts)
   const possible = [...freq.entries()]
     .filter(([tag, count]) => !resolvedSet.has(tag) && !GENERIC_STOP.has(tag) && count >= 1)
     .map(([tag, count]) => ({ tag, count, priority: count + (tag.includes('_(') ? 4 : 0) }))
     .sort((a, b) => b.priority - a.priority || b.count - a.count)
     .slice(0, 30)
-  const typed = await mapLimit(possible, 2, async (item) => {
+  const classify = async (items) => mapLimit(items, 4, async (item) => {
     try {
       const info = await safeTagInfo(item.tag)
       return { ...item, info }
@@ -634,6 +707,9 @@ async function discoverTagCandidates(posts, resolvedSet) {
       return { ...item, info: { exists: false, type: 0 } }
     }
   })
+  const typed = await classify(possible.slice(0, 12))
+  const strong = typed.filter((i) => i.info?.exists && i.info.type === 4)
+  if ((deep || strong.length < 4) && !requestScope.getStore()?.signal.aborted) typed.push(...await classify(possible.slice(12)))
   const characters = typed.filter((i) => i.info?.exists && i.info.type === 4)
   const copyrights = typed.filter((i) => i.info?.exists && i.info.type === 3)
   return { characters, copyrights }
@@ -663,8 +739,8 @@ async function resolveCandidate(rawCandidate) {
   return { tag: '', note: '', error: `候选名没匹配到确定的角色标签（${raw}）`, suggestions: suggestions.slice(0, 5) }
 }
 
-async function verifyCandidate(tag, resolved) {
-  const posts = await safePosts([tag], 100)
+async function verifyCandidate(tag, resolved, sampleLimit = 30) {
+  const posts = await safePosts([tag], sampleLimit)
   if (!posts.length) {
     return { tag, n: 0, coverage: 0, pct: {}, misses: [], partials: [], softStats: [], error: '标签存在但没取到作品样本' }
   }
@@ -672,8 +748,12 @@ async function verifyCandidate(tag, resolved) {
   for (const post of posts) {
     const set = new Set(String(post?.tags || '').split(/\s+/).filter(Boolean))
     for (const tagName of resolved) {
-      if (set.has(tagName) || (TAG_ALIASES[tagName] || []).some((alias) => set.has(alias))) {
+      if (set.has(tagName)) {
         counts.set(tagName, (counts.get(tagName) || 0) + 1)
+      } else if ((TAG_ALIASES[tagName] || []).some((alias) => set.has(alias))) {
+        // A generic "horns" or "wings" label is weaker than the specific type.
+        const generic = ['horns', 'wings'].some((alias) => (TAG_ALIASES[tagName] || []).includes(alias) && set.has(alias))
+        counts.set(tagName, (counts.get(tagName) || 0) + (generic ? 0.35 : 1))
       }
     }
   }
@@ -738,41 +818,69 @@ function renderCandidate(candidate, index, source) {
 
 // ── main entry ─────────────────────────────────────────────────────────────
 
-export async function searchCharacter({
+export async function searchCharacter(options = {}) {
+  const mode = ['auto', 'source', 'character', 'deep'].includes(options.mode) ? options.mode : 'auto'
+  const controller = new AbortController()
+  const defaultDuration = mode === 'deep' ? DEEP_BUDGET_MS : DEFAULT_BUDGET_MS
+  const duration = Number.isFinite(options.budgetMs) ? Math.max(10, Math.min(defaultDuration, options.budgetMs)) : defaultDuration
+  const timer = setTimeout(() => controller.abort(new Error('全局检索时间到')), duration)
+  try {
+    return await requestScope.run({ signal: controller.signal, controller, blockedHosts: new Set() }, () => runSearchCharacter({ ...options, mode }))
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
+}
+
+async function runSearchCharacter({
   image = '',
   features = '',
   tags = [],
   candidate = '',
   numres = 5,
+  mode = 'auto',
 } = {}) {
-  const rawTags = extractFeatureTags(features, tags)
+  const extracted = extractFeatureTags(features, tags)
+  const rawTags = extracted.length > 24 ? [...extracted].sort((a, b) => weightOf(b) - weightOf(a)).slice(0, 24) : extracted
   const lines = []
   lines.push('【二次元角色识别｜SauceNAO 图搜 + Safebooru 标签核对】')
+  if (rawTags.length < extracted.length) lines.push('特征过多，优先保留 24 个高权重标签。')
 
   // Stage 1: reverse image search and tag validation run concurrently.
-  const [sauce, validation] = await Promise.all([
-    image ? searchSauceNao({ image, numres }) : Promise.resolve(null),
-    (async () => {
-      if (!rawTags.length) return { valid: [], invalid: [], info: new Map() }
-      const checked = await mapLimit(rawTags, 2, async (tag) => {
-        try {
-          const info = await safeTagInfo(tag)
-          return { tag, exists: Boolean(info.exists), info }
-        } catch (error) {
-          return { tag, exists: false, info: null, error: error?.message || String(error) }
-        }
-      })
-      return {
-        valid: checked.filter((x) => x.exists).map((x) => x.tag),
-        invalid: checked.filter((x) => !x.exists && !x.error).map((x) => x.tag),
-        info: new Map(checked.filter((x) => x.exists).map((x) => [x.tag, x.info])),
+  // In source-only mode do not make unrelated tag calls. In auto mode,
+  // strong source evidence may return immediately; a deep or character
+  // request never skips the requested character verification.
+  const sauceTask = image && mode !== 'character' ? searchSauceNao({ image, numres }) : Promise.resolve(null)
+  if (mode === 'source') {
+    const sauce = await sauceTask
+    return [...lines, ...renderSauce(sauce), '【判断】仅查询原图来源线索，未核对角色身份。'].join('\n')
+  }
+  const validationTask = (async () => {
+    if (!rawTags.length) return { valid: [], invalid: [], unavailable: [] }
+    const checked = await mapLimit(rawTags, 4, async (tag) => {
+      try {
+        const info = await safeTagInfo(tag)
+        return { tag, exists: Boolean(info.exists) }
+      } catch (error) {
+        return { tag, exists: false, error: error?.message || String(error) }
       }
-    })(),
-  ])
+    })
+    return {
+      valid: checked.filter((x) => x.exists).map((x) => x.tag),
+      invalid: checked.filter((x) => !x.exists && !x.error).map((x) => x.tag),
+      unavailable: checked.filter((x) => x.error).map((x) => x.tag),
+    }
+  })()
+  const sauce = await sauceTask
   lines.push(...renderSauce(sauce))
+  if (mode === 'auto' && !candidate && rawTags.length === 0 && strongSourceLead(sauce)) {
+    return [...lines, '【判断】找到高相似 Pixiv 作品来源线索；可优先打开原作品核对，未证明完全相同或角色身份。要求认角色时传 features 或 mode=deep。'].join('\n')
+  }
+  const validation = await validationTask
+  if (validation.unavailable.length) lines.push(`⚠ 未能核验标签：${validation.unavailable.join(', ')}（网络错误或时间预算，非标签不存在）`)
 
   // Stage 2: resolve optional candidate + feature tags.
-  const requested = await resolveCandidate(candidate)
+  const requested = requestScope.getStore()?.signal.aborted ? { tag: '', error: '时间预算已用完，候选未核对' } : await resolveCandidate(candidate)
   if (candidate && requested.error) {
     lines.push(`【指定候选】${requested.error}`)
     if (requested.suggestions?.length) {
@@ -794,10 +902,10 @@ export async function searchCharacter({
   let selected = null
   let queryNotes = []
   let selectedFromBroad = false
-  if (valid.length) {
+  if (valid.length && !requestScope.getStore()?.signal.aborted) {
     const runTiers = (tiers) => Promise.all(tiers.map(async (tier) => {
       try {
-        const posts = await safePosts(tier.tags, 100)
+        const posts = await safePosts(tier.tags, mode === 'deep' ? 100 : 50)
         return { ...tier, posts }
       } catch (error) {
         return { ...tier, posts: [], error: error?.message || String(error) }
@@ -807,7 +915,7 @@ export async function searchCharacter({
     const tierResults = await runTiers(tiers)
     selected = tierResults.find((r) => r.posts.length >= 3) || tierResults.find((r) => r.posts.length >= 1) || null
     let broadTried = []
-    if (!selected) {
+    if (!selected && !requestScope.getStore()?.signal.aborted) {
       broadTried = buildBroadTiers(valid)
       if (broadTried.length) {
         const broadResults = await runTiers(broadTried)
@@ -826,7 +934,7 @@ export async function searchCharacter({
   let discoveredCopyrights = []
   if (selected) {
     queryNotes.push(`【标签库反查】${selectedFromBroad ? '严格组合没命中，放宽为 ' : ''}${selected.name}（${selected.tags.join(' + ')}）命中 ${selected.posts.length} 张样本`)
-    const discovered = await discoverTagCandidates(selected.posts, new Set(valid))
+    const discovered = await discoverTagCandidates(selected.posts, new Set(valid), mode === 'deep')
     discoveredCharacters = discovered.characters.slice(0, 6)
     discoveredCopyrights = discovered.copyrights.slice(0, 4)
   }
@@ -845,17 +953,25 @@ export async function searchCharacter({
   }
   if (requested.tag) pushCandidate(requested.tag, 0, 'requested')
   for (const c of discoveredCharacters) pushCandidate(c.tag, c.count, 'discovered')
-  const targetVerify = verifyList.slice(0, 3)
+  const targetVerify = verifyList.slice(0, mode === 'deep' ? 6 : 5)
 
-  const verifications = []
+  let verifications = []
   if (valid.length) {
-    for (const item of targetVerify) {
+    const verify = async (item, limit) => {
       try {
-        const result = await verifyCandidate(item.tag, valid)
-        verifications.push({ ...item, ...result })
+        const result = await verifyCandidate(item.tag, valid, limit)
+        return { ...item, ...result }
       } catch (error) {
-        verifications.push({ ...item, tag: item.tag, n: 0, coverage: 0, pct: {}, error: error?.message || String(error) })
+        return { ...item, tag: item.tag, n: 0, coverage: 0, pct: {}, error: error?.message || String(error) }
       }
+    }
+    verifications = await mapLimit(targetVerify, 3, (item) => verify(item, 30))
+    // Increase samples only for the strongest close candidates in deep mode.
+    if (mode === 'deep' && !requestScope.getStore()?.signal.aborted) {
+      const ranked = verifications.filter((item) => item.n >= 20).sort((a, b) => b.coverage - a.coverage).slice(0, 2)
+      const expanded = await mapLimit(ranked, 2, (item) => verify(item, 100))
+      const replacements = new Map(expanded.filter((item) => item.n > 0).map((item) => [item.tag, item]))
+      verifications = verifications.map((item) => replacements.get(item.tag) || item)
     }
     // Evidence decides the order: a requested name with poor feature coverage
     // must not hide a much better tag-database candidate.
@@ -877,14 +993,16 @@ export async function searchCharacter({
 
   // Stage 5: compact decision guidance.
   const top = verifications[0]
+  const second = verifications.find((item, index) => index > 0 && item.n > 0)
   const evidence = []
+  if (requestScope.getStore()?.signal.aborted) evidence.push('已达全局检索时间预算；以下为已完成的证据，不代表查遍所有来源')
   if (sauce?.ok && sauce.top >= 60) evidence.push('SauceNAO 有强命中，先看上面的标题/来源')
   if (requested.tag && top && top.tag !== requested.tag && top.n > 0 && top.coverage >= 0.45) {
     evidence.push(`指定候选 \`${requested.tag}\` 特征对不上，更支持标签库候选 \`${top.tag}\`（覆盖率 ${pctText(top.coverage)}）`)
   }
   if (top && top.n > 0) {
-    if (top.coverage >= 0.7) evidence.push(`首选 \`${top.tag}\` 的特征覆盖率 ${pctText(top.coverage)}，可作为高置信候选；仍建议用官方立绘/百科确认`)
-    else if (top.coverage >= 0.45) evidence.push(`\`${top.tag}\` 特征覆盖率 ${pctText(top.coverage)}，只能算待定候选；先把对不上的硬特征核对掉再拍板`)
+    if (top.coverage >= 0.7 && top.n >= 10 && valid.filter((t) => weightOf(t) >= 2).length >= 3 && !top.misses.some((m) => HARD_TAGS.has(m.tag)) && (!second || top.coverage - second.coverage >= 0.12)) evidence.push(`首选 \`${top.tag}\` 的特征覆盖率 ${pctText(top.coverage)}，可作为高置信候选；仍建议用官方立绘/百科确认`)
+    else if (top.coverage >= 0.45) evidence.push(`\`${top.tag}\` 特征覆盖率 ${pctText(top.coverage)}，只能算待定候选；样本过少、特征不充分、硬特征冲突或候选比分接近时，不应拍板。`)
     else evidence.push(`最高覆盖率仅 ${pctText(top.coverage)}，证据不足，不要落名字；补准角/翼/尾/配饰特征或换更清楚的图再查`)
   } else if (!sauce?.ok || sauce.top < 50) {
     evidence.push('图搜没有可靠命中，标签库也没给出可核对候选：不要硬套名字；可以补充更具体的固定特征再查，或改用百科/官方图人工核对')

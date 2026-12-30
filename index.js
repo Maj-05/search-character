@@ -35,6 +35,7 @@ export function apply(ctx) {
         },
         candidate: str('已想到的候选角色名或标准标签（如 "hina_(blue_archive)" / "空崎日奈"）；传入后会单独拉该角色的作品逐项核对特征'),
         numres: num('SauceNAO 返回条数，默认 5'),
+        mode: { type: 'string', enum: ['auto', 'source', 'character', 'deep'], description: 'auto 默认；source 只找原图来源；character 只做角色标签核对；deep 深度核对。找图源不等于认出角色。' },
       },
       required: [],
       additionalProperties: false,
