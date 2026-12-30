@@ -1,5 +1,9 @@
 # search-character
 
+**Anime Character Identification & Reverse Search Tool**
+
+Combines SauceNAO source lookup, Safebooru tag-based candidate discovery, and reference-post attribute verification. Original artwork provenance and character identification are distinct results; neither is inferred from appearance tags alone. Lightweight Node.js 22+ CLI and DSH plugin, no runtime dependencies.
+
 二次元角色识别 / 通用搜图工具：**SauceNAO 通用反查 + Safebooru 标签库特征反查 + 候选角色逐项特征核对**。
 
 不是“以图搜本”接口。它解决的是“这个角色是谁”：当一张图是换装、局部改图或 AI 图，搜不到原图出处时，也能从抗换装的固定特征缩小候选，并告诉你每个候选到底对上了哪些特征、哪些对不上；证据不足时明确提示不要落名字。
@@ -55,6 +59,7 @@ node bin/search-character.mjs --features "银色长发、蓝眼、黑色恶魔�
 | `-i, --image <路径\|URL\|data URL>` | 要查的图；本地路径、`http(s)` 链接、`data:image/...` 均可 |
 | `-f, --features <文本>` | 固定特征，中文描述或英文标签均可 |
 | `-t, --tags <tag1,tag2>` | 显式 Booru 标签，可重复、逗号分隔 |
+| `--fixed-tags <tag1,tag2>` | 已确认固定的特征，提升权重 |
 | `-c, --candidate <名字\|tag>` | 候选角色名或标准角色标签，单独核对 |
 | `-n, --numres <1-10>` | SauceNAO 返回条数，默认 5 |
 | `--mode <auto\|source\|character\|deep>` | 搜索路线 |
@@ -83,6 +88,28 @@ Hina 的标签核对输出示例（仅展示格式；样本和评分可能随标
 - 图搜没有可靠命中时，低分条目会明确标成“低分误配（只作参考，不能当出处）”，不会当成结果。
 - 标签候选只说明“标签库中这些角色与特征相符”，不是身份证明；高覆盖率仍建议看官方立绘。覆盖率低或硬特征对不上时，工具会直接说不要拍板。
 - 换装类特征（圣诞帽、蝴蝶结等）会列出但不扣分；如果角色特征里本来就包含固定配饰（如皇冠、眼罩、耳饰），建议用 `tags` 显式传标准标签。
+
+## 通用特征与权重
+
+| 权重 | 特征与标签 | 说明 |
+| --- | --- | --- |
+| 硬特征 3 | 猫耳、机械耳 `mechanical_ears`、狐尾 `fox_tail`、机械尾 `mechanical_tail`、第三眼 `third_eye`、条形码印记 `barcode`、光环、异色瞳 | 区分高辨识度固定外观；具体标签由站点查询校验，不保证每个标签都已收录。 |
+| 主要特征 2 | 竖瞳 `slit_pupils`、特殊形状瞳孔 `symbol-shaped_pupils`、泪痣、眼罩、呆毛、挑染、渐变发 `gradient_hair`、多色发 `multicolored_hair`、螺旋卷发 `drill_hair`、发色瞳色 | 作为身份辅助证据；通用或不确定形状仍须参考原设。 |
+| 细节 1.5 | 长短发、普通发型、未明确固定的小配饰 | 不等于角色身份。 |
+| 软特征 0 | 圣诞帽、魔女帽 `witch_hat`、泳装、浴衣 `yukata`、女仆装、丝带、蝴蝶结、眼镜 `glasses` | 默认不用于候选排除；仅有软特征不会发起身份反查。 |
+
+确定眼镜等确为角色固定设计时，使用 `--fixed-tags glasses`（或 DSH/库 `fixedTags: ["glasses"]`），该次检索会明确提高至权重 3。单纯写在 `--tags` 中不意味着它是不可更换的。实际标签不存在或查询失败时会如实提示，不伪造映射证据。
+
+## 实测模板
+
+以下命令需本地图片和联网环境；仓库自动测试使用合成响应，不上传真实样图：
+
+```bash
+node bin/search-character.mjs --image ./sample_artwork.png --features "银白长发、异色瞳、呆毛、猫耳、圣诞帽、蝴蝶结"
+node bin/search-character.mjs --mode character --features "黑发、挑染、尖耳、光环" --tags "pointy_ears,halo,streaked_hair"
+node bin/search-character.mjs --mode character --features "紫发、异色瞳、蝠翼" --candidate "target_character_tag"
+node bin/search-character.mjs --mode character --features "紫发、眼镜、竖瞳" --fixed-tags glasses
+```
 
 ## 特征写法
 
