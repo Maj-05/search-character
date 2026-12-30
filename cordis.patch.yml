@@ -1,0 +1,4 @@
+# DSH host bundle: mounts the search_character tool.
+- insert:
+    - id: search-character
+      name: 'search-character'

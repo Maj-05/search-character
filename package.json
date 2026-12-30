@@ -1,0 +1,44 @@
+{
+  "name": "search-character",
+  "version": "0.1.0",
+  "description": "二次元角色识别/通用搜图：SauceNAO 通用反查 + Safebooru 标签反查与候选特征逐项核对。",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./search": "./src/character-search.js"
+  },
+  "bin": {
+    "search-character": "./bin/search-character.mjs"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "src",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "start": "node bin/search-character.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "anime",
+    "character-recognition",
+    "reverse-image-search",
+    "saucenao",
+    "safebooru",
+    "danbooru",
+    "dsh-plugin"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

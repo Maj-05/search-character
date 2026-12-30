@@ -1,0 +1,897 @@
+/**
+ * Dedicated anime character / illustration lookup.
+ *
+ * Two complementary channels, both bounded to image / tag databases:
+ *  1. SauceNAO general reverse image search (HTML endpoint, no API key needed).
+ *  2. Safebooru tag database (Danbooru-style English tags) for feature-based
+ *     candidate discovery and per-character feature verification.
+ *
+ * The old reverse_image_search (soutubot) is for doujin/book sources only and is
+ * deliberately not used here.
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const SAFE_API = 'https://safebooru.org/index.php'
+const SAFE_AUTOCOMPLETE = 'https://safebooru.org/autocomplete.php'
+const SAUCE_URL = 'https://saucenao.com/search.php'
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024
+const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+const WORKSPACE = path.join(DSH_HOME, 'fish-soul', 'workspace')
+const ATTACHMENT_ROOT = path.join(DSH_HOME, 'attachments', 'v1', 'objects')
+
+// ── tiny network helpers ───────────────────────────────────────────────────
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+      headers: { 'User-Agent': UA, ...(options.headers || {}) },
+    })
+  } catch (error) {
+    if (error?.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`)
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function fetchText(url, options = {}, timeoutMs = 20000) {
+  const res = await fetchWithTimeout(url, options, timeoutMs)
+  const text = await res.text()
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return text
+}
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (true) {
+      const index = cursor++
+      if (index >= items.length) break
+      out[index] = await fn(items[index], index)
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
+// ── image loading ──────────────────────────────────────────────────────────
+
+function stripQuotes(value) {
+  return String(value ?? '').trim().replace(/^["']|["']$/g, '')
+}
+
+function sniffMime(buffer) {
+  if (!buffer || buffer.length < 12) return ''
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg'
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png'
+  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  if (buffer.toString('ascii', 0, 4) === 'GIF8') return 'image/gif'
+  return ''
+}
+
+function extensionForMime(mime) {
+  if (mime === 'image/png') return '.png'
+  if (mime === 'image/webp') return '.webp'
+  if (mime === 'image/gif') return '.gif'
+  return '.jpg'
+}
+
+function resolveLocalImage(raw) {
+  let value = stripQuotes(raw)
+  if (!value) return ''
+  if (/^file:\/\//i.test(value)) {
+    try { value = fileURLToPath(value) } catch { /* keep original */ }
+  }
+  const candidates = []
+  if (path.isAbsolute(value)) {
+    candidates.push(value)
+  } else {
+    candidates.push(path.resolve(process.cwd(), value), path.join(WORKSPACE, value))
+  }
+  // A bare 64-char attachment hash.
+  if (/^[a-f0-9]{64}$/i.test(value)) {
+    candidates.unshift(path.join(ATTACHMENT_ROOT, value.slice(0, 2), value))
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate
+    } catch { /* try next */ }
+  }
+  return ''
+}
+
+async function loadImage(input) {
+  const raw = stripQuotes(input)
+  if (!raw) throw new Error('没有给图片')
+
+  if (/^data:/i.test(raw)) {
+    const match = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(raw)
+    if (!match) throw new Error('data URL 格式不对')
+    const mime = (match[1] || 'image/jpeg').toLowerCase()
+    const buffer = match[2] ? Buffer.from(match[3], 'base64') : Buffer.from(decodeURIComponent(match[3]), 'binary')
+    if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) throw new Error('图片为空或超过 15MB')
+    const actualMime = sniffMime(buffer) || mime
+    if (!/^image\//.test(actualMime)) throw new Error('data URL 不是图片')
+    return { buffer, mime: actualMime, filename: 'image' + extensionForMime(actualMime), source: 'data URL' }
+  }
+
+  if (/^https?:\/\//i.test(raw)) {
+    const res = await fetchWithTimeout(raw, { headers: { Accept: 'image/*,*/*;q=0.8' } }, 30000)
+    if (!res.ok) throw new Error(`下载图片失败：HTTP ${res.status}`)
+    const buffer = Buffer.from(await res.arrayBuffer())
+    if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) throw new Error('图片为空或超过 15MB')
+    const mime = sniffMime(buffer) || (res.headers.get('content-type') || '').split(';')[0].trim()
+    if (!/^image\//.test(mime)) throw new Error('链接返回的不是图片')
+    return { buffer, mime, filename: 'image' + extensionForMime(mime), source: 'URL' }
+  }
+
+  const local = resolveLocalImage(raw)
+  if (!local) throw new Error('找不到本地图片文件（聊天图片请传附件规范化副本的完整路径）')
+  const buffer = await fs.promises.readFile(local)
+  if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) throw new Error('图片为空或超过 15MB')
+  const mime = sniffMime(buffer) || 'image/jpeg'
+  return { buffer, mime, filename: path.basename(local), source: local }
+}
+
+// ── SauceNAO ───────────────────────────────────────────────────────────────
+
+function decodeHtml(value) {
+  return String(value)
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function parseSauceHtml(html) {
+  const blocks = String(html).split(/(?=<div class="result(?:\s|"))/i)
+  const results = []
+  for (const block of blocks) {
+    if (!/^<div class="result(?:\s|")/i.test(block)) continue
+    if (/id="result-hidden-notification"/i.test(block)) continue
+    if (!/resulttable/i.test(block)) continue
+    const sim = block.match(/class="resultsimilarityinfo"[^>]*>\s*([\d.]+)\s*%/i)
+    if (!sim) continue
+    const score = Number(sim[1])
+    const titleMatch = block.match(/<div class="resulttitle"[^>]*>([\s\S]*?)<\/div>/i)
+    const title = titleMatch ? decodeHtml(titleMatch[1]) : ''
+    const columns = [...block.matchAll(/<div class="resultcontentcolumn"[^>]*>([\s\S]*?)<\/div>/gi)]
+      .map((m) => decodeHtml(m[1]))
+      .filter(Boolean)
+    const content = columns.join(' / ')
+    const linkPool = columns.length
+      ? [...block.matchAll(/<div class="resultcontentcolumn"[^>]*>([\s\S]*?)<\/div>/gi)]
+          .flatMap((m) => [...m[1].matchAll(/href="(https?:\/\/[^"]+)"/gi)].map((x) => x[1]))
+      : []
+    const rawLinks = linkPool.length
+      ? linkPool
+      : [...block.matchAll(/href="(https?:\/\/[^"]+)"/gi)].map((m) => m[1])
+    const links = [...new Set(
+      rawLinks
+        .map((url) => url.replace(/&amp;/g, '&'))
+        .filter((url) => !/saucenao\.com|lens\.google|iqdb\.org|tineye\.com|trace\.moe|ascii2d\.net|yandex\.com\/images|static\/siteicons/i.test(url)),
+    )]
+    results.push({ score, title, content, links: links.slice(0, 2) })
+  }
+  results.sort((a, b) => b.score - a.score)
+  return { results, top: results[0]?.score ?? 0 }
+}
+
+export async function searchSauceNao({ image, numres = 5 } = {}) {
+  let loaded
+  try {
+    loaded = await loadImage(image)
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) }
+  }
+  const form = new FormData()
+  form.append('file', new Blob([loaded.buffer], { type: loaded.mime }), loaded.filename)
+  form.append('db', '999')
+  form.append('numres', String(Math.min(10, Math.max(1, Number(numres) || 5))))
+  let html
+  try {
+    html = await fetchText(SAUCE_URL, { method: 'POST', body: form }, 45000)
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) }
+  }
+  if (!/Sauce Found\?/i.test(html) && !/class="resulttable"/i.test(html)) {
+    if (/cloudflare|challenge/i.test(html)) return { ok: false, error: 'SauceNAO 触发了人机验证' }
+    return { ok: false, error: 'SauceNAO 返回了异常页面' }
+  }
+  return { ok: true, ...parseSauceHtml(html) }
+}
+
+function renderSauce(sauce) {
+  const lines = ['【图搜｜SauceNAO 通用反查】']
+  if (!sauce) {
+    lines.push('未传 image，跳过图搜。')
+    return lines
+  }
+  if (!sauce.ok) {
+    lines.push(`没跑通：${sauce.error}`)
+    return lines
+  }
+  const top = Number(sauce.top || 0)
+  if (top >= 60) lines.push(`最高匹配 ${top.toFixed(1)}%（强命中）`)
+  else if (top >= 50) lines.push(`最高匹配 ${top.toFixed(1)}%（近似命中，需核对标题/人物/画风）`)
+  else lines.push(`最高匹配 ${top.toFixed(1)}%（低于 50%，按误配忽略；无可靠图搜命中）`)
+
+  const shown = sauce.results.filter((r) => r.score >= 50).slice(0, 4)
+  for (const [index, r] of shown.entries()) {
+    const label = r.score >= 60 ? '' : '近似｜'
+    const title = r.title || '（无标题）'
+    lines.push(`${index + 1}. ${label}${r.score.toFixed(1)}%｜${title}`)
+    if (r.content) lines.push(`   ${r.content.length > 240 ? r.content.slice(0, 237) + '…' : r.content}`)
+    if (r.links?.length) lines.push(`   链接：${r.links.join('  ')}`)
+  }
+  if (shown.length === 0) {
+    const low = sauce.results.filter((r) => r.score < 50).slice(0, 2)
+    if (low.length) lines.push(`低分误配（只作参考，不能当出处）：${low.map((r) => `${r.score.toFixed(1)}% ${r.title || '无标题'}`).join('；')}`)
+  }
+  return lines
+}
+
+// ── Safebooru tag database ─────────────────────────────────────────────────
+
+const tagInfoCache = new Map()
+const postCache = new Map()
+
+function decodeXml(value) {
+  return String(value)
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&quot;|&#34;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+}
+
+async function safeTagInfo(rawTag) {
+  const tag = String(rawTag ?? '').trim().toLowerCase()
+  if (!tag) return { exists: false, name: '' }
+  if (tagInfoCache.has(tag)) return tagInfoCache.get(tag)
+  let xml
+  for (let attempt = 0; ; attempt++) {
+    try {
+      xml = await fetchText(`${SAFE_API}?page=dapi&s=tag&q=index&name=${encodeURIComponent(tag)}`, {}, 15000)
+      break
+    } catch (error) {
+      if (/HTTP 404/.test(error?.message || '') && attempt >= 2) {
+        const miss = { exists: false, name: tag }
+        tagInfoCache.set(tag, miss)
+        return miss
+      }
+      if (attempt >= 2) throw error
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
+    }
+  }
+  const el = xml.match(/<tag\b[^>]*>/i)
+  if (!el) {
+    const miss = { exists: false, name: tag }
+    tagInfoCache.set(tag, miss)
+    return miss
+  }
+  const attrs = {}
+  for (const m of el[0].matchAll(/(\w+)="([^"]*)"/g)) attrs[m[1]] = decodeXml(m[2])
+  const info = {
+    exists: true,
+    name: attrs.name || tag,
+    type: Number(attrs.type || 0),
+    count: Number(attrs.count || 0) || 0,
+  }
+  tagInfoCache.set(tag, info)
+  return info
+}
+
+async function safeAutocomplete(query) {
+  const text = await fetchText(`${SAFE_AUTOCOMPLETE}?q=${encodeURIComponent(query)}`, {}, 12000)
+  try {
+    const arr = JSON.parse(text)
+    return Array.isArray(arr) ? arr.map((item) => ({ label: String(item.label || ''), value: String(item.value || '') })) : []
+  } catch {
+    return []
+  }
+}
+
+async function safePosts(rawTags, limit = 100) {
+  const tags = [...new Set((Array.isArray(rawTags) ? rawTags : [rawTags])
+    .map((t) => String(t ?? '').trim().toLowerCase().replace(/\s+/g, '_'))
+    .filter(Boolean))]
+  if (!tags.length) return []
+  const key = tags.join('+') + '|' + limit
+  if (postCache.has(key)) return postCache.get(key)
+  const url = `${SAFE_API}?page=dapi&s=post&q=index&json=1&limit=${Math.min(100, Math.max(1, limit))}`
+    + `&tags=${tags.map(encodeURIComponent).join('+')}`
+  const text = await fetchText(url, {}, 30000)
+  const trimmed = text.trim()
+  if (!trimmed) return []
+  if (trimmed.startsWith('<')) throw new Error('Safebooru 返回了验证页或错误页')
+  let data
+  try { data = JSON.parse(trimmed) } catch { throw new Error('Safebooru 返回格式异常') }
+  const posts = Array.isArray(data) ? data : []
+  postCache.set(key, posts)
+  return posts
+}
+
+// ── feature text → Booru tags ──────────────────────────────────────────────
+
+// The patterns intentionally accept both Chinese descriptions and common English tags.
+// Multiple patterns may match one phrase; duplicates are removed afterwards.
+const TAG_RULES = [
+  // hair colour
+  { re: /银白|银发|白发|白毛|雪白.{0,2}发|白色.{0,2}发|white\s*hair|silver\s*hair/i, tags: ['white_hair'] },
+  { re: /灰发|灰白.{0,2}发|grey\s*hair|gray\s*hair/i, tags: ['grey_hair'] },
+  { re: /金发|金色.{0,2}发|blonde\s*hair|blond\s*hair/i, tags: ['blonde_hair'] },
+  { re: /棕发|褐色.{0,2}发|茶发|brown\s*hair/i, tags: ['brown_hair'] },
+  { re: /黑发(?!夹|饰|卡|带|绳|圈|箍|簪)|黑色.{0,2}发|black\s*hair/i, tags: ['black_hair'] },
+  { re: /红发(?!夹|饰|卡|带|绳|圈|箍|簪)|红色.{0,2}发|red\s*hair/i, tags: ['red_hair'] },
+  { re: /粉发|粉色.{0,2}发|pink\s*hair/i, tags: ['pink_hair'] },
+  { re: /紫发|紫色.{0,2}发|purple\s*hair/i, tags: ['purple_hair'] },
+  { re: /蓝发(?!夹|饰|卡|带|绳|圈|箍|簪)|蓝色.{0,2}发|blue\s*hair/i, tags: ['blue_hair'] },
+  { re: /绿发|绿色.{0,2}发|green\s*hair/i, tags: ['green_hair'] },
+  { re: /橙发|橙色.{0,2}发|orange\s*hair/i, tags: ['orange_hair'] },
+  { re: /渐变发|挑染|streaked\s*hair/i, tags: ['streaked_hair'] },
+  // eyes
+  { re: /蓝(?:眼|瞳|眸)|蓝色.{0,2}(?:眼睛|眼|瞳)|蓝眸|blue\s*eyes?/i, tags: ['blue_eyes'] },
+  { re: /青(?:蓝)?(?:眼|瞳|眸)|aqua\s*eyes?/i, tags: ['aqua_eyes'] },
+  { re: /红(?:眼|瞳|眸)|赤瞳|红色.{0,2}(?:眼睛|眼|瞳)|red\s*eyes?/i, tags: ['red_eyes'] },
+  { re: /粉(?:眼|瞳|眸)|粉色.{0,2}(?:眼睛|眼|瞳)|pink\s*eyes?/i, tags: ['pink_eyes'] },
+  { re: /紫(?:眼|瞳|眸)|紫色.{0,2}(?:眼睛|眼|瞳)|violet\s*eyes?|purple\s*eyes?/i, tags: ['violet_eyes'] },
+  { re: /黄(?:眼|瞳|眸)|金(?:眼|瞳)|金色.{0,2}(?:眼睛|眼|瞳)|yellow\s*eyes?|gold(?:en)?\s*eyes?/i, tags: ['yellow_eyes'] },
+  { re: /绿(?:眼|瞳|眸)|绿色.{0,2}(?:眼睛|眼|瞳)|green\s*eyes?/i, tags: ['green_eyes'] },
+  { re: /蓝.{0,2}黄|黄.{0,2}蓝/, tags: ['blue_eyes', 'yellow_eyes'] },
+  { re: /异色瞳|异色眼|heterochromia/i, tags: ['heterochromia'] },
+  { re: /渐变瞳|gradient\s*eyes?/i, tags: ['gradient_eyes'] },
+  // hair structure
+  { re: /长发|长直发|披肩发|及腰|long\s*hair/i, tags: ['long_hair'] },
+  { re: /短发|齐肩|波波头|short\s*hair/i, tags: ['short_hair'] },
+  { re: /双马尾|twintails?|twin\s*tails?/i, tags: ['twintails'] },
+  { re: /双麻花辫|双麻花|twin\s*braids?/i, tags: ['twin_braids'] },
+  { re: /麻花辫|辫子|braids?/i, tags: ['braids'] },
+  { re: /单马尾|马尾|ponytail|pony\s*tail/i, tags: ['ponytail'] },
+  { re: /呆毛|ahoge/i, tags: ['ahoge'] },
+  { re: /卷发|波浪发|大波浪|curly\s*hair|wavy\s*hair/i, tags: ['curly_hair'] },
+  { re: /直发|straight\s*hair/i, tags: ['straight_hair'] },
+  { re: /姬发式|公主切|hime\s*cut/i, tags: ['hime_cut'] },
+  { re: /齐刘海|blunt\s*bangs/i, tags: ['blunt_bangs'] },
+  // horns / wings / tail / ears / species
+  { re: /龙角|竜角|龙之角|dragon\s*horns?/i, tags: ['dragon_horns'] },
+  { re: /黑角|黑色.{0,2}角|black\s*horns?/i, tags: ['black_horns'] },
+  { re: /恶魔角|魅魔角|demon\s*horns?/i, tags: ['demon_horns'] },
+  { re: /角(?!色)|horns?/i, tags: ['horns'] },
+  { re: /蝠翼|蝙蝠翼|蝙蝠翅膀|bat\s*wings?/i, tags: ['bat_wings'] },
+  { re: /龙翼|竜翼|龙翅膀|dragon\s*wings?/i, tags: ['dragon_wings'] },
+  { re: /恶魔翼|demon\s*wings?/i, tags: ['demon_wings'] },
+  { re: /天使翼|angel\s*wings?/i, tags: ['angel_wings'] },
+  { re: /翅膀|翼|wings?/i, tags: ['wings'] },
+  { re: /龙尾|竜尾|龙之尾|dragon\s*tail/i, tags: ['dragon_tail'] },
+  { re: /尾巴|龙尾|竜尾|恶魔尾|魅魔尾|猫尾|狐尾|狼尾|\btail\b/i, tags: ['tail'] },
+  { re: /兽耳|animal\s*ears?/i, tags: ['animal_ears'] },
+  { re: /马耳|horse\s*ears?/i, tags: ['horse_ears'] },
+  { re: /猫耳|猫耳朵|cat\s*ears?/i, tags: ['cat_ears'] },
+  { re: /狐耳|狐狸耳|fox\s*ears?/i, tags: ['fox_ears'] },
+  { re: /狼耳|wolf\s*ears?/i, tags: ['wolf_ears'] },
+  { re: /兔耳|rabbit\s*ears?/i, tags: ['rabbit_ears'] },
+  { re: /狗耳|dog\s*ears?/i, tags: ['dog_ears'] },
+  { re: /尖耳|尖耳朵|精灵耳|长耳|pointy\s*ears?|elf\s*ears?/i, tags: ['pointy_ears'] },
+  { re: /光环|天使环|halo/i, tags: ['halo'] },
+  { re: /龙娘|龙女|小龙娘|dragon\s*girl/i, tags: ['dragon_girl'] },
+  { re: /魅魔(?!角|翼|尾)|succubus/i, tags: ['succubus'] },
+  { re: /恶魔(?!角|翼|尾巴|尾|翅膀)|demon\s*girl/i, tags: ['demon_girl'] },
+  { re: /天使(?!翼|翅膀|环)|angel/i, tags: ['angel'] },
+  { re: /精灵(?!耳)|elf/i, tags: ['elf'] },
+  { re: /吸血鬼|vampire/i, tags: ['vampire'] },
+  { re: /人鱼|mermaid/i, tags: ['mermaid'] },
+  // fixed accessories (not ordinary clothing)
+  { re: /王冠|皇冠|crown|tiara/i, tags: ['crown'] },
+  { re: /发卡|发饰|头饰|发夹|hair\s*ornament|hairpin/i, tags: ['hair_ornament'] },
+  { re: /花饰|花束|花形头饰|hair\s*flower/i, tags: ['hair_flower'] },
+  { re: /眼罩|eyepatch/i, tags: ['eyepatch'] },
+  { re: /泪痣|mole\s*under\s*eye/i, tags: ['mole_under_eye'] },
+  { re: /纹身|tattoo/i, tags: ['tattoo'] },
+  { re: /伤疤|疤痕|scar/i, tags: ['scar'] },
+  { re: /面具|mask/i, tags: ['mask'] },
+  { re: /眼镜|glasses/i, tags: ['glasses'] },
+  { re: /耳环|耳坠|耳饰|earrings?/i, tags: ['earrings'] },
+  { re: /吊牌|铭牌|name\s*tag/i, tags: ['name_tag'] },
+  { re: /铃铛|bell/i, tags: ['bell'] },
+  { re: /项圈|collar/i, tags: ['collar'] },
+  { re: /颈环|choker/i, tags: ['choker'] },
+  // clothing / scene / expression: kept as soft tags for reference, not primary queries
+  { re: /圣诞帽|santa\s*hat/i, tags: ['santa_hat'] },
+  { re: /圣诞装|圣诞服|圣诞老人|santa\s*costume/i, tags: ['santa_costume'] },
+  { re: /圣诞|christmas/i, tags: ['christmas'] },
+  { re: /红丝带|红色丝带|红缎带|red\s*ribbon/i, tags: ['red_ribbon'] },
+  { re: /丝带|缎带|ribbon/i, tags: ['ribbon'] },
+  { re: /蝴蝶结|bow/i, tags: ['bow'] },
+  { re: /哥特萝莉|哥特|gothic\s*lolita/i, tags: ['gothic_lolita'] },
+  { re: /和服|kimono/i, tags: ['kimono'] },
+  { re: /泳装|泳衣|swimsuit/i, tags: ['swimsuit'] },
+  { re: /女仆|maid/i, tags: ['maid'] },
+  { re: /校服|school\s*uniform/i, tags: ['school_uniform'] },
+  { re: /盔甲|铠甲|armor/i, tags: ['armor'] },
+  { re: /南瓜灯|pumpkin|jack-o.*lantern/i, tags: ['pumpkin'] },
+  { re: /礼物|礼盒|gift|present/i, tags: ['gift'] },
+  { re: /圣诞树|christmas\s*tree/i, tags: ['christmas_tree'] },
+  { re: /脸红|blush/i, tags: ['blush'] },
+  { re: /微笑|smile/i, tags: ['smile'] },
+  { re: /坐姿|跪坐|坐着|sitting|seiza/i, tags: ['sitting'] },
+]
+
+const WING_COLOR_RULES = [
+  { re: /黑.{0,4}(?:翼|翅膀)|黑色.{0,4}翼|black\s*wings?/i, tags: ['black_wings'] },
+  { re: /白.{0,4}(?:翼|翅膀)|白色.{0,4}翼|white\s*wings?/i, tags: ['white_wings'] },
+  { re: /蓝.{0,4}(?:翼|翅膀)|青.{0,4}(?:翼|翅膀)|blue\s*wings?/i, tags: ['blue_wings'] },
+  { re: /红.{0,4}(?:翼|翅膀)|红色.{0,4}翼|red\s*wings?/i, tags: ['red_wings'] },
+  { re: /紫.{0,4}(?:翼|翅膀)|紫色.{0,4}翼|purple\s*wings?/i, tags: ['purple_wings'] },
+]
+
+const HARD_TAGS = new Set([
+  'dragon_horns', 'black_horns', 'demon_horns', 'horns',
+  'bat_wings', 'dragon_wings', 'demon_wings', 'angel_wings', 'wings',
+  'dragon_tail', 'tail', 'animal_ears', 'horse_ears', 'cat_ears', 'fox_ears', 'wolf_ears',
+  'rabbit_ears', 'dog_ears', 'pointy_ears', 'halo', 'heterochromia',
+  'dragon_girl', 'demon_girl', 'succubus', 'angel', 'elf', 'vampire', 'mermaid',
+])
+const PRIMARY_TAGS = new Set([
+  'white_hair', 'silver_hair', 'grey_hair', 'blonde_hair', 'brown_hair', 'black_hair',
+  'red_hair', 'pink_hair', 'purple_hair', 'blue_hair', 'green_hair', 'orange_hair', 'aqua_hair', 'gradient_hair',
+  'blue_eyes', 'aqua_eyes', 'red_eyes', 'pink_eyes', 'purple_eyes', 'violet_eyes', 'yellow_eyes', 'green_eyes',
+  'orange_eyes', 'brown_eyes', 'grey_eyes', 'black_eyes', 'gradient_eyes',
+])
+const DETAIL_TAGS = new Set([
+  'long_hair', 'short_hair', 'twintails', 'ponytail', 'twin_braids', 'braids', 'ahoge', 'streaked_hair',
+  'curly_hair', 'straight_hair', 'hime_cut', 'blunt_bangs', 'crown', 'hair_ornament', 'hair_flower',
+  'eyepatch', 'mole_under_eye', 'tattoo', 'scar', 'mask', 'glasses', 'earrings', 'collar', 'choker',
+  'name_tag', 'bell', 'blue_wings', 'black_wings', 'white_wings', 'red_wings', 'purple_wings',
+])
+const SOFT_TAGS = new Set([
+  'santa_hat', 'santa_costume', 'christmas', 'christmas_tree', 'ribbon', 'red_ribbon', 'bow', 'gift',
+  'pumpkin', 'blush', 'smile', 'open_mouth', 'sitting', 'seiza', 'looking_at_viewer', 'bare_shoulders',
+  'swimsuit', 'kimono', 'maid', 'school_uniform', 'uniform', 'armor', 'gothic_lolita',
+])
+const GENERIC_STOP = new Set([
+  '1girl', '1boy', 'solo', 'multiple_girls', 'multiple_boys', 'highres', 'absurdres', 'commentary',
+  'commentary_request', 'translated', 'english_text', 'watermark', 'signature', 'border', 'simple_background',
+  'white_background', 'transparent_background', 'blurry', 'lowres', 'bad_id', 'bad_pixiv_id', 'artist_name',
+  'web_address', 'patreon_username', 'twitter_username', 'pixiv_id', 'dated', 'traditional_media', 'sketch',
+  'monochrome', 'greyscale', 'comic', 'speech_bubble', 'text', 'no_humans', 'male_focus', 'female_focus',
+  'breasts', 'large_breasts', 'huge_breasts', 'small_breasts', 'flat_chest', 'cleavage', 'navel', 'thighs',
+  'ass', 'pantyhose', 'thighhighs', 'nipples', 'topless', 'nude', 'underwear', 'lingerie', 'panties',
+  'blush', 'smile', 'open_mouth', 'closed_mouth', 'looking_at_viewer', 'looking_away', 'eyes', 'hair',
+  'long_hair', 'short_hair', 'bangs', 'blue_sky', 'outdoors', 'indoors', 'day', 'night', 'chair', 'bed',
+  'on_bed', 'on_back', 'lying', 'sitting', 'standing', 'seiza', 'kneeling', 'red_eyes', 'blue_eyes',
+  'blonde_hair', 'brown_hair', 'black_hair', 'white_hair', 'red_hair', 'pink_hair', 'purple_hair',
+  'blue_hair', 'green_hair', 'ribbon', 'bow', 'smile', 'teeth', 'blush', 'sweat', 'tears', 'happy',
+  'sad', 'angry', 'surprised', 'serious', 'expressionless', 'parted_lips', 'hands', 'hand', 'fingers',
+  'arms', 'arm', 'legs', 'leg', 'feet', 'foot', 'barefoot', 'shoes', 'boots', 'gloves', 'dress', 'skirt',
+  'shirt', 'jacket', 'hairband', 'headband', 'hat', 'necklace', 'bracelet', 'choker', 'santa_costume',
+  'santa_hat', 'christmas', 'gift', 'pumpkin', 'heart', 'star', 'sparkle', 'logo', 'emblem',
+  'dragon', 'hat', 'fangs', 'long_sleeves', 'official_art', 'mob_cap', 'holding', 'weapon', 'pants',
+  'sky', 'maid_headdress', 'claws', 'closed_eyes', 'braid', 'cosplay', 'holding_weapon', 'fang',
+  'food', 'translation_request', 'copyright_name', 'alternate_costume', 'hood', '2girls', 'multiple_boys',
+  'white_background', 'grey_background', 'yellow_background', 'pink_background', 'blue_background',
+  'red_background', 'black_background', 'gradient_background', 'upper_body', 'full_body', 'cowboy_shot',
+])
+
+// Safebooru searches purple_eyes as an alias of violet_eyes, but verification
+// reads raw post tags; accept either spelling when counting a candidate.
+const TAG_ALIASES = {
+  purple_eyes: ['violet_eyes'],
+  violet_eyes: ['purple_eyes'],
+  black_horns: ['horns'],
+  demon_horns: ['horns'],
+  dragon_horns: ['horns'],
+  bat_wings: ['wings'],
+  dragon_wings: ['wings'],
+  demon_wings: ['wings'],
+  angel_wings: ['wings'],
+  black_wings: ['wings'],
+  white_wings: ['wings'],
+  blue_wings: ['wings'],
+  red_wings: ['wings'],
+  purple_wings: ['wings'],
+}
+
+function normalizeTag(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '_').replace(/-/g, '_')
+}
+
+export function extractFeatureTags(features, explicitTags) {
+  const text = String(features ?? '').trim()
+  const tags = []
+  if (text) {
+    for (const rule of TAG_RULES) {
+      if (rule.re.test(text)) tags.push(...rule.tags)
+    }
+    for (const rule of WING_COLOR_RULES) {
+      if (rule.re.test(text)) tags.push(...rule.tags)
+    }
+    // Allow callers to pass bare English Booru tags in the feature text.
+    for (const token of text.split(/[\s,，、;；/|]+/)) {
+      const clean = stripQuotes(token).replace(/[,，。.;；]+$/g, '')
+      if (/^[a-zA-Z][a-zA-Z0-9_()]*[_()][a-zA-Z0-9_()]*$/.test(clean)) {
+        tags.push(normalizeTag(clean.replace(/[()]/g, (ch) => ch)))
+      }
+    }
+  }
+  const explicit = Array.isArray(explicitTags) ? explicitTags : (explicitTags ? [explicitTags] : [])
+  for (const tag of explicit) {
+    const cleaned = normalizeTag(tag)
+    if (cleaned) tags.push(cleaned)
+  }
+  return pruneRedundant([...new Set(tags)])
+}
+
+function pruneRedundant(tags) {
+  let out = [...tags]
+  const specific = {
+    horns: ['dragon_horns', 'black_horns', 'demon_horns'],
+    wings: ['bat_wings', 'dragon_wings', 'demon_wings', 'angel_wings', 'blue_wings', 'black_wings', 'white_wings', 'red_wings', 'purple_wings'],
+    tail: ['dragon_tail'],
+  }
+  for (const [generic, list] of Object.entries(specific)) {
+    if (out.includes(generic) && list.some((t) => out.includes(t))) out = out.filter((t) => t !== generic)
+  }
+  if (out.includes('black_horns') && (out.includes('demon_horns') || out.includes('dragon_horns'))) {
+    out = out.filter((t) => t !== 'black_horns')
+  }
+  return out
+}
+
+function weightOf(tag) {
+  if (HARD_TAGS.has(tag)) return 3
+  if (PRIMARY_TAGS.has(tag)) return 2
+  if (DETAIL_TAGS.has(tag)) return 1.5
+  if (SOFT_TAGS.has(tag)) return 0
+  return 1.5
+}
+
+export function buildTiers(tags) {
+  const hard = tags.filter((t) => HARD_TAGS.has(t))
+  const primary = tags.filter((t) => PRIMARY_TAGS.has(t))
+  const nonSoft = tags.filter((t) => !SOFT_TAGS.has(t))
+  const tiers = []
+  const add = (name, list) => {
+    const unique = [...new Set(list)]
+    if (!unique.length) return
+    if (tiers.some((tier) => tier.tags.join('+') === unique.join('+'))) return
+    tiers.push({ name, tags: unique })
+  }
+  add('全部固定特征', nonSoft)
+  add('硬特征+发色瞳色', [...hard, ...primary])
+  add('硬特征', hard)
+  if (!tiers.length) add('含换装/场景特征', tags)
+  return tiers
+}
+
+// When the strict tag combinations return nothing, try two distinctive hard
+// features at a time (horn + wing, horn + tail, ...) instead of giving up.
+export function buildBroadTiers(tags) {
+  const hard = tags.filter((t) => HARD_TAGS.has(t))
+  if (!hard.length) return []
+  const pick = (order) => order.find((t) => hard.includes(t)) || ''
+  const horn = pick(['dragon_horns', 'demon_horns', 'horns', 'black_horns'])
+  const wing = pick(['dragon_wings', 'demon_wings', 'bat_wings', 'angel_wings', 'wings'])
+  const tail = pick(['dragon_tail', 'tail'])
+  const ear = pick(['horse_ears', 'animal_ears', 'cat_ears', 'fox_ears', 'wolf_ears', 'rabbit_ears', 'dog_ears', 'pointy_ears'])
+  const halo = hard.includes('halo') ? 'halo' : ''
+  const pairs = []
+  const addPair = (a, b) => {
+    if (!a || !b || a === b) return
+    const tags = [a, b]
+    if (pairs.some((p) => p.tags.join('+') === tags.join('+'))) return
+    pairs.push({ name: '宽松硬特征组合', tags })
+  }
+  addPair(horn, wing)
+  addPair(horn, tail)
+  addPair(wing, tail)
+  addPair(horn, halo)
+  addPair(wing, halo)
+  addPair(horn, ear)
+  addPair(wing, ear)
+  if (!pairs.length && hard.length >= 2) pairs.push({ name: '宽松硬特征', tags: hard.slice(0, 2) })
+  return pairs.slice(0, 4)
+}
+
+function aggregateTags(posts) {
+  const freq = new Map()
+  for (const post of posts) {
+    for (const tag of String(post?.tags || '').split(/\s+/).filter(Boolean)) {
+      freq.set(tag, (freq.get(tag) || 0) + 1)
+    }
+  }
+  return freq
+}
+
+async function discoverTagCandidates(posts, resolvedSet) {
+  const freq = aggregateTags(posts)
+  const possible = [...freq.entries()]
+    .filter(([tag, count]) => !resolvedSet.has(tag) && !GENERIC_STOP.has(tag) && count >= 1)
+    .map(([tag, count]) => ({ tag, count, priority: count + (tag.includes('_(') ? 4 : 0) }))
+    .sort((a, b) => b.priority - a.priority || b.count - a.count)
+    .slice(0, 30)
+  const typed = await mapLimit(possible, 2, async (item) => {
+    try {
+      const info = await safeTagInfo(item.tag)
+      return { ...item, info }
+    } catch {
+      return { ...item, info: { exists: false, type: 0 } }
+    }
+  })
+  const characters = typed.filter((i) => i.info?.exists && i.info.type === 4)
+  const copyrights = typed.filter((i) => i.info?.exists && i.info.type === 3)
+  return { characters, copyrights }
+}
+
+async function resolveCandidate(rawCandidate) {
+  const raw = String(rawCandidate ?? '').trim()
+  if (!raw) return { tag: '', note: '' }
+  const direct = normalizeTag(raw)
+  try {
+    const info = await safeTagInfo(direct)
+    if (info.exists && info.type === 4) return { tag: info.name, note: `精确匹配 ${raw}` }
+  } catch { /* try autocomplete */ }
+  let suggestions = []
+  try { suggestions = await safeAutocomplete(raw) } catch { /* ignore */ }
+  // Only auto-resolve suggestions that start at a tag boundary, e.g. "hina"
+  // -> "hina_(blue_archive)", never "hina" -> "hinanawi_tenshi".
+  const strong = suggestions.filter((s) => s.value === direct || s.value.startsWith(direct + '_(') || s.value.startsWith(direct + '_'))
+  for (const suggestion of strong.slice(0, 4)) {
+    try {
+      const info = await safeTagInfo(suggestion.value)
+      if (info.exists && info.type === 4) {
+        return { tag: info.name, note: `按候选名自动匹配：${suggestion.label}`, suggestions: suggestions.slice(0, 5) }
+      }
+    } catch { /* try next */ }
+  }
+  return { tag: '', note: '', error: `候选名没匹配到确定的角色标签（${raw}）`, suggestions: suggestions.slice(0, 5) }
+}
+
+async function verifyCandidate(tag, resolved) {
+  const posts = await safePosts([tag], 100)
+  if (!posts.length) {
+    return { tag, n: 0, coverage: 0, pct: {}, misses: [], partials: [], softStats: [], error: '标签存在但没取到作品样本' }
+  }
+  const counts = new Map(resolved.map((t) => [t, 0]))
+  for (const post of posts) {
+    const set = new Set(String(post?.tags || '').split(/\s+/).filter(Boolean))
+    for (const tagName of resolved) {
+      if (set.has(tagName) || (TAG_ALIASES[tagName] || []).some((alias) => set.has(alias))) {
+        counts.set(tagName, (counts.get(tagName) || 0) + 1)
+      }
+    }
+  }
+  const n = posts.length
+  const pct = {}
+  let totalWeight = 0
+  let hitWeight = 0
+  const misses = []
+  const partials = []
+  const softStats = []
+  for (const tagName of resolved) {
+    const ratio = (counts.get(tagName) || 0) / n
+    pct[tagName] = ratio
+    const weight = weightOf(tagName)
+    if (weight <= 0) {
+      softStats.push({ tag: tagName, pct: ratio })
+      continue
+    }
+    totalWeight += weight
+    hitWeight += weight * ratio
+    if (ratio < 0.15) misses.push({ tag: tagName, pct: ratio })
+    else if (ratio < 0.5) partials.push({ tag: tagName, pct: ratio })
+  }
+  return {
+    tag,
+    n,
+    coverage: totalWeight > 0 ? hitWeight / totalWeight : 0,
+    pct,
+    misses,
+    partials,
+    softStats,
+  }
+}
+
+function pctText(ratio) {
+  return `${Math.round((ratio || 0) * 100)}%`
+}
+
+function renderCandidate(candidate, index, source) {
+  const lines = []
+  const label = index === 0 ? '首选候选' : `候选 ${index + 1}`
+  const coverage = pctText(candidate.coverage)
+  const src = source === 'requested' ? '指定候选' : `标签库出现 ${candidate.count ?? '?'} 次`
+  lines.push(`- ${label}：\`${candidate.tag}\`（${src}｜特征覆盖率 ${coverage}，样本 ${candidate.n} 张角色图）`)
+  const items = Object.entries(candidate.pct || {})
+    .filter(([tag]) => !SOFT_TAGS.has(tag))
+    .sort((a, b) => (weightOf(b[0]) - weightOf(a[0])) || (b[1] - a[1]))
+    .slice(0, 12)
+    .map(([tag, ratio]) => `${tag} ${pctText(ratio)}`)
+  if (items.length) lines.push(`  逐项核对：${items.join(' · ')}`)
+  if (candidate.misses?.length) {
+    const hardMisses = candidate.misses.filter((m) => HARD_TAGS.has(m.tag) || PRIMARY_TAGS.has(m.tag))
+    if (hardMisses.length) lines.push(`  ⚠ 对不上：${hardMisses.map((m) => `${m.tag} ${pctText(m.pct)}`).join('、')}（硬特征/发色瞳色不一致，谨慎）`)
+    else lines.push(`  对不上：${candidate.misses.map((m) => `${m.tag} ${pctText(m.pct)}`).join('、')}`)
+  }
+  if (candidate.partials?.length) lines.push(`  只部分命中：${candidate.partials.map((m) => `${m.tag} ${pctText(m.pct)}`).join('、')}`)
+  const soft = (candidate.softStats || []).filter((s) => s.pct > 0.02).slice(0, 4)
+  if (soft.length) lines.push(`  换装/场景类（不作排除）：${soft.map((s) => `${s.tag} ${pctText(s.pct)}`).join('、')}`)
+  if (candidate.error) lines.push(`  核对失败：${candidate.error}`)
+  return lines
+}
+
+// ── main entry ─────────────────────────────────────────────────────────────
+
+export async function searchCharacter({
+  image = '',
+  features = '',
+  tags = [],
+  candidate = '',
+  numres = 5,
+} = {}) {
+  const rawTags = extractFeatureTags(features, tags)
+  const lines = []
+  lines.push('【二次元角色识别｜SauceNAO 图搜 + Safebooru 标签核对】')
+
+  // Stage 1: reverse image search and tag validation run concurrently.
+  const [sauce, validation] = await Promise.all([
+    image ? searchSauceNao({ image, numres }) : Promise.resolve(null),
+    (async () => {
+      if (!rawTags.length) return { valid: [], invalid: [], info: new Map() }
+      const checked = await mapLimit(rawTags, 2, async (tag) => {
+        try {
+          const info = await safeTagInfo(tag)
+          return { tag, exists: Boolean(info.exists), info }
+        } catch (error) {
+          return { tag, exists: false, info: null, error: error?.message || String(error) }
+        }
+      })
+      return {
+        valid: checked.filter((x) => x.exists).map((x) => x.tag),
+        invalid: checked.filter((x) => !x.exists && !x.error).map((x) => x.tag),
+        info: new Map(checked.filter((x) => x.exists).map((x) => [x.tag, x.info])),
+      }
+    })(),
+  ])
+  lines.push(...renderSauce(sauce))
+
+  // Stage 2: resolve optional candidate + feature tags.
+  const requested = await resolveCandidate(candidate)
+  if (candidate && requested.error) {
+    lines.push(`【指定候选】${requested.error}`)
+    if (requested.suggestions?.length) {
+      lines.push(`可能的名字：${requested.suggestions.map((s) => s.label).join('；')}（可把对应英文 tag 传给 candidate）`)
+    }
+  } else if (requested.tag) {
+    lines.push(`【指定候选】\`${requested.tag}\`（${requested.note}）`)
+  }
+
+  const valid = validation.valid
+  if (rawTags.length === 0) {
+    lines.push('【特征标签】没给出固定特征标签。先看图抓：角/耳/翼/尾/光环/异色瞳/发型挑染/固定配饰，忽略圣诞帽、丝带这类可换装元素，再用中文写进 features（或直接传 tags）。')
+  } else {
+    lines.push(`【特征标签】${valid.join(', ') || '（无有效标签）'}`)
+    if (validation.invalid.length) lines.push(`⚠ 标签库未收录，已忽略：${validation.invalid.join(', ')}`)
+  }
+
+  // Stage 3: discover character candidates via progressively relaxed tag queries.
+  let selected = null
+  let queryNotes = []
+  let selectedFromBroad = false
+  if (valid.length) {
+    const runTiers = (tiers) => Promise.all(tiers.map(async (tier) => {
+      try {
+        const posts = await safePosts(tier.tags, 100)
+        return { ...tier, posts }
+      } catch (error) {
+        return { ...tier, posts: [], error: error?.message || String(error) }
+      }
+    }))
+    const tiers = buildTiers(valid).slice(0, 3)
+    const tierResults = await runTiers(tiers)
+    selected = tierResults.find((r) => r.posts.length >= 3) || tierResults.find((r) => r.posts.length >= 1) || null
+    let broadTried = []
+    if (!selected) {
+      broadTried = buildBroadTiers(valid)
+      if (broadTried.length) {
+        const broadResults = await runTiers(broadTried)
+        selected = broadResults.find((r) => r.posts.length >= 3) || broadResults.find((r) => r.posts.length >= 1) || null
+        if (selected) selectedFromBroad = true
+      }
+    }
+    if (!selected) {
+      const allTried = [...tiers, ...broadTried]
+      const firstError = [...tierResults].find((r) => r.error)?.error
+      queryNotes = [`【标签库反查】按 ${allTried.map((t) => t.tags.join('+')).join(' / ')} 都没搜到作品${firstError ? `（${firstError}）` : ''}。`]
+    }
+  }
+
+  let discoveredCharacters = []
+  let discoveredCopyrights = []
+  if (selected) {
+    queryNotes.push(`【标签库反查】${selectedFromBroad ? '严格组合没命中，放宽为 ' : ''}${selected.name}（${selected.tags.join(' + ')}）命中 ${selected.posts.length} 张样本`)
+    const discovered = await discoverTagCandidates(selected.posts, new Set(valid))
+    discoveredCharacters = discovered.characters.slice(0, 6)
+    discoveredCopyrights = discovered.copyrights.slice(0, 4)
+  }
+  lines.push(...queryNotes)
+  if (discoveredCopyrights.length) {
+    lines.push(`作品线索：${discoveredCopyrights.map((c) => `${c.tag}（${c.count}）`).join('、')}`)
+  }
+
+  // Stage 4: verify candidate(s) against the extracted fixed features.
+  const verifyList = []
+  const seen = new Set()
+  const pushCandidate = (tag, count, source) => {
+    if (!tag || seen.has(tag)) return
+    seen.add(tag)
+    verifyList.push({ tag, count, source })
+  }
+  if (requested.tag) pushCandidate(requested.tag, 0, 'requested')
+  for (const c of discoveredCharacters) pushCandidate(c.tag, c.count, 'discovered')
+  const targetVerify = verifyList.slice(0, 3)
+
+  const verifications = []
+  if (valid.length) {
+    for (const item of targetVerify) {
+      try {
+        const result = await verifyCandidate(item.tag, valid)
+        verifications.push({ ...item, ...result })
+      } catch (error) {
+        verifications.push({ ...item, tag: item.tag, n: 0, coverage: 0, pct: {}, error: error?.message || String(error) })
+      }
+    }
+    // Evidence decides the order: a requested name with poor feature coverage
+    // must not hide a much better tag-database candidate.
+    verifications.sort((a, b) => (b.coverage || 0) - (a.coverage || 0) || (b.count || 0) - (a.count || 0))
+  } else if (targetVerify.length) {
+    lines.push('未给特征标签，无法做逐项核对；只能确认候选标签存在。')
+  }
+
+  if (verifications.length) {
+    lines.push('【候选核对｜按输入特征在该角色作品里的占比】')
+    for (const [index, item] of verifications.entries()) {
+      lines.push(...renderCandidate(item, index, item.source))
+    }
+  } else if (selected && discoveredCharacters.length === 0) {
+    lines.push('【候选核对】样本里没解析出角色标签，无法给出候选。')
+  } else if (!selected && !requested.tag) {
+    lines.push('【候选核对】没有可核对的候选。')
+  }
+
+  // Stage 5: compact decision guidance.
+  const top = verifications[0]
+  const evidence = []
+  if (sauce?.ok && sauce.top >= 60) evidence.push('SauceNAO 有强命中，先看上面的标题/来源')
+  if (requested.tag && top && top.tag !== requested.tag && top.n > 0 && top.coverage >= 0.45) {
+    evidence.push(`指定候选 \`${requested.tag}\` 特征对不上，更支持标签库候选 \`${top.tag}\`（覆盖率 ${pctText(top.coverage)}）`)
+  }
+  if (top && top.n > 0) {
+    if (top.coverage >= 0.7) evidence.push(`首选 \`${top.tag}\` 的特征覆盖率 ${pctText(top.coverage)}，可作为高置信候选；仍建议用官方立绘/百科确认`)
+    else if (top.coverage >= 0.45) evidence.push(`\`${top.tag}\` 特征覆盖率 ${pctText(top.coverage)}，只能算待定候选；先把对不上的硬特征核对掉再拍板`)
+    else evidence.push(`最高覆盖率仅 ${pctText(top.coverage)}，证据不足，不要落名字；补准角/翼/尾/配饰特征或换更清楚的图再查`)
+  } else if (!sauce?.ok || sauce.top < 50) {
+    evidence.push('图搜没有可靠命中，标签库也没给出可核对候选：不要硬套名字；可以补充更具体的固定特征再查，或改用百科/官方图人工核对')
+  }
+  if (evidence.length) {
+    lines.push('【判断】' + evidence.join('；'))
+  }
+  lines.push('提示：搜本/同人志用 reverse_image_search；动漫截图用 search_anime。')
+  return lines.join('\n')
+}
