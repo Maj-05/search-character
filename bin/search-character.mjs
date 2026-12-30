@@ -11,6 +11,7 @@ const HELP = `search-character — 二次元角色识别 / 通用搜图
   -i, --image <路径|URL|data URL>  要查的图（本地路径、http/https、data URL）
   -f, --features <文本>            固定特征，中文描述或英文 tag 均可
   -t, --tags <tag1,tag2>          显式 Booru 标签（可重复，逗号分隔）
+  --fixed-tags <tag1,tag2>         已确认属于角色的固定配饰/特征，提升为硬特征
   -c, --candidate <名字|tag>      候选角色名或标准角色标签，单独做逐项核对
   -n, --numres <1-10>             SauceNAO 返回条数，默认 5
   --mode <auto|source|character|deep>  自动、仅图源、仅认角色、深度
@@ -30,7 +31,7 @@ function fail(message) {
 }
 
 function parseArgs(argv) {
-  const options = { image: '', features: '', tags: [], candidate: '', numres: 5, mode: 'auto', help: false }
+  const options = { image: '', features: '', tags: [], fixedTags: [], candidate: '', numres: 5, mode: 'auto', help: false }
   const positionals = []
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -47,6 +48,9 @@ function parseArgs(argv) {
     else if (arg === '-t' || arg === '--tags') {
       const value = next()
       options.tags.push(...value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean))
+    } else if (arg === '--fixed-tags' || arg === '--fixed') {
+      const value = next()
+      options.fixedTags.push(...value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean))
     } else if (arg === '--') {
       positionals.push(...argv.slice(i + 1))
       break
@@ -73,7 +77,7 @@ if (options.help) {
   console.log(HELP)
   process.exit(0)
 }
-if (!options.image && !options.features && options.tags.length === 0 && !options.candidate) {
+if (!options.image && !options.features && options.tags.length === 0 && options.fixedTags.length === 0 && !options.candidate) {
   console.log(HELP)
   process.exit(2)
 }
@@ -83,6 +87,7 @@ try {
     image: options.image,
     features: options.features,
     tags: options.tags,
+    fixedTags: options.fixedTags,
     candidate: options.candidate,
     numres: options.numres,
     mode: options.mode,

@@ -33,6 +33,10 @@ export function apply(ctx) {
           items: { type: 'string' },
           description: '显式 Safebooru/Danbooru 标签数组（如 ["dragon_horns","white_hair","blue_eyes"]）；与 features 合并',
         },
+        fixedTags: {
+          type: 'array', items: { type: 'string' },
+          description: '只有确认这确实是角色的固定配饰或特征时使用（如 ["glasses"]）；加入特征并提升为硬特征，默认普通配饰不参与排除。',
+        },
         candidate: str('已想到的候选角色名或标准标签（如 "hina_(blue_archive)" / "空崎日奈"）；传入后会单独拉该角色的作品逐项核对特征'),
         numres: num('SauceNAO 返回条数，默认 5'),
         mode: { type: 'string', enum: ['auto', 'source', 'character', 'deep'], description: 'auto 默认；source 只找原图来源；character 只做角色标签核对；deep 深度核对。找图源不等于认出角色。' },

@@ -445,7 +445,9 @@ const TAG_RULES = [
   { re: /蓝发(?!夹|饰|卡|带|绳|圈|箍|簪)|蓝色.{0,2}发|blue\s*hair/i, tags: ['blue_hair'] },
   { re: /绿发|绿色.{0,2}发|green\s*hair/i, tags: ['green_hair'] },
   { re: /橙发|橙色.{0,2}发|orange\s*hair/i, tags: ['orange_hair'] },
-  { re: /渐变发|挑染|streaked\s*hair/i, tags: ['streaked_hair'] },
+  { re: /挑染|streaked\s*hair/i, tags: ['streaked_hair'] },
+  { re: /渐变发|渐变色头发|gradient\s*hair/i, tags: ['gradient_hair'] },
+  { re: /多色发|双色发|多色头发|multicolored\s*hair/i, tags: ['multicolored_hair'] },
   // eyes
   { re: /蓝(?:眼|瞳|眸)|蓝色.{0,2}(?:眼睛|眼|瞳)|蓝眸|blue\s*eyes?/i, tags: ['blue_eyes'] },
   { re: /青(?:蓝)?(?:眼|瞳|眸)|aqua\s*eyes?/i, tags: ['aqua_eyes'] },
@@ -456,6 +458,8 @@ const TAG_RULES = [
   { re: /绿(?:眼|瞳|眸)|绿色.{0,2}(?:眼睛|眼|瞳)|green\s*eyes?/i, tags: ['green_eyes'] },
   { re: /蓝.{0,2}黄|黄.{0,2}蓝/, tags: ['blue_eyes', 'yellow_eyes'] },
   { re: /异色瞳|异色眼|heterochromia/i, tags: ['heterochromia'] },
+  { re: /竖瞳|竖线瞳孔|slit\s*pupils?/i, tags: ['slit_pupils'] },
+  { re: /特殊形状瞳孔|特殊形瞳|符号瞳|星形瞳|爱心瞳|symbol[-_ ]shaped\s*pupils?/i, tags: ['symbol-shaped_pupils'] },
   { re: /渐变瞳|gradient\s*eyes?/i, tags: ['gradient_eyes'] },
   // hair structure
   { re: /长发|长直发|披肩发|及腰|long\s*hair/i, tags: ['long_hair'] },
@@ -466,6 +470,7 @@ const TAG_RULES = [
   { re: /单马尾|马尾|ponytail|pony\s*tail/i, tags: ['ponytail'] },
   { re: /呆毛|ahoge/i, tags: ['ahoge'] },
   { re: /卷发|波浪发|大波浪|curly\s*hair|wavy\s*hair/i, tags: ['curly_hair'] },
+  { re: /螺旋卷发|钻头卷发|钻头发|drill\s*hair/i, tags: ['drill_hair'] },
   { re: /直发|straight\s*hair/i, tags: ['straight_hair'] },
   { re: /姬发式|公主切|hime\s*cut/i, tags: ['hime_cut'] },
   { re: /齐刘海|blunt\s*bangs/i, tags: ['blunt_bangs'] },
@@ -480,8 +485,11 @@ const TAG_RULES = [
   { re: /天使翼|angel\s*wings?/i, tags: ['angel_wings'] },
   { re: /翅膀|翼|wings?/i, tags: ['wings'] },
   { re: /龙尾|竜尾|龙之尾|dragon\s*tail/i, tags: ['dragon_tail'] },
+  { re: /狐尾|狐狸尾|fox\s*tail/i, tags: ['fox_tail'] },
+  { re: /机械尾|机器尾|机械尾巴|mechanical\s*tail/i, tags: ['mechanical_tail'] },
   { re: /尾巴|龙尾|竜尾|恶魔尾|魅魔尾|猫尾|狐尾|狼尾|\btail\b/i, tags: ['tail'] },
   { re: /兽耳|animal\s*ears?/i, tags: ['animal_ears'] },
+  { re: /机械耳|机器人耳|机器耳|mechanical\s*ears?/i, tags: ['mechanical_ears'] },
   { re: /马耳|horse\s*ears?/i, tags: ['horse_ears'] },
   { re: /猫耳|猫耳朵|cat\s*ears?/i, tags: ['cat_ears'] },
   { re: /狐耳|狐狸耳|fox\s*ears?/i, tags: ['fox_ears'] },
@@ -490,6 +498,8 @@ const TAG_RULES = [
   { re: /狗耳|dog\s*ears?/i, tags: ['dog_ears'] },
   { re: /尖耳|尖耳朵|精灵耳|长耳|pointy\s*ears?|elf\s*ears?/i, tags: ['pointy_ears'] },
   { re: /光环|天使环|halo/i, tags: ['halo'] },
+  { re: /第三只眼|第三眼|third\s*eye/i, tags: ['third_eye'] },
+  { re: /条形码印记|条码印记|条形码纹身|barcode/i, tags: ['barcode'] },
   { re: /龙娘|龙女|小龙娘|dragon\s*girl/i, tags: ['dragon_girl'] },
   { re: /魅魔(?!角|翼|尾)|succubus/i, tags: ['succubus'] },
   { re: /恶魔(?!角|翼|尾巴|尾|翅膀)|demon\s*girl/i, tags: ['demon_girl'] },
@@ -514,6 +524,8 @@ const TAG_RULES = [
   { re: /颈环|choker/i, tags: ['choker'] },
   // clothing / scene / expression: kept as soft tags for reference, not primary queries
   { re: /圣诞帽|santa\s*hat/i, tags: ['santa_hat'] },
+  { re: /魔女帽|女巫帽|巫师帽|witch\s*hat/i, tags: ['witch_hat'] },
+  { re: /浴衣|yukata/i, tags: ['yukata'] },
   { re: /圣诞装|圣诞服|圣诞老人|santa\s*costume/i, tags: ['santa_costume'] },
   { re: /圣诞|christmas/i, tags: ['christmas'] },
   { re: /红丝带|红色丝带|红缎带|red\s*ribbon/i, tags: ['red_ribbon'] },
@@ -544,8 +556,8 @@ const WING_COLOR_RULES = [
 const HARD_TAGS = new Set([
   'dragon_horns', 'black_horns', 'demon_horns', 'horns',
   'bat_wings', 'dragon_wings', 'demon_wings', 'angel_wings', 'wings',
-  'dragon_tail', 'tail', 'animal_ears', 'horse_ears', 'cat_ears', 'fox_ears', 'wolf_ears',
-  'rabbit_ears', 'dog_ears', 'pointy_ears', 'halo', 'heterochromia',
+  'dragon_tail', 'fox_tail', 'mechanical_tail', 'tail', 'animal_ears', 'mechanical_ears', 'horse_ears', 'cat_ears', 'fox_ears', 'wolf_ears',
+  'rabbit_ears', 'dog_ears', 'pointy_ears', 'halo', 'heterochromia', 'third_eye', 'barcode',
   'dragon_girl', 'demon_girl', 'succubus', 'angel', 'elf', 'vampire', 'mermaid',
 ])
 const PRIMARY_TAGS = new Set([
@@ -553,17 +565,19 @@ const PRIMARY_TAGS = new Set([
   'red_hair', 'pink_hair', 'purple_hair', 'blue_hair', 'green_hair', 'orange_hair', 'aqua_hair', 'gradient_hair',
   'blue_eyes', 'aqua_eyes', 'red_eyes', 'pink_eyes', 'purple_eyes', 'violet_eyes', 'yellow_eyes', 'green_eyes',
   'orange_eyes', 'brown_eyes', 'grey_eyes', 'black_eyes', 'gradient_eyes',
+  'slit_pupils', 'symbol-shaped_pupils', 'mole_under_eye', 'eyepatch',
+  'ahoge', 'streaked_hair', 'multicolored_hair', 'drill_hair',
 ])
 const DETAIL_TAGS = new Set([
   'long_hair', 'short_hair', 'twintails', 'ponytail', 'twin_braids', 'braids', 'ahoge', 'streaked_hair',
   'curly_hair', 'straight_hair', 'hime_cut', 'blunt_bangs', 'crown', 'hair_ornament', 'hair_flower',
-  'eyepatch', 'mole_under_eye', 'tattoo', 'scar', 'mask', 'glasses', 'earrings', 'collar', 'choker',
+  'tattoo', 'scar', 'mask', 'earrings', 'collar', 'choker',
   'name_tag', 'bell', 'blue_wings', 'black_wings', 'white_wings', 'red_wings', 'purple_wings',
 ])
 const SOFT_TAGS = new Set([
   'santa_hat', 'santa_costume', 'christmas', 'christmas_tree', 'ribbon', 'red_ribbon', 'bow', 'gift',
   'pumpkin', 'blush', 'smile', 'open_mouth', 'sitting', 'seiza', 'looking_at_viewer', 'bare_shoulders',
-  'swimsuit', 'kimono', 'maid', 'school_uniform', 'uniform', 'armor', 'gothic_lolita',
+  'swimsuit', 'kimono', 'yukata', 'witch_hat', 'glasses', 'maid', 'school_uniform', 'uniform', 'armor', 'gothic_lolita',
 ])
 const GENERIC_STOP = new Set([
   '1girl', '1boy', 'solo', 'multiple_girls', 'multiple_boys', 'highres', 'absurdres', 'commentary',
@@ -593,6 +607,7 @@ const GENERIC_STOP = new Set([
 // reads raw post tags; accept either spelling when counting a candidate.
 const TAG_ALIASES = {
   purple_eyes: ['violet_eyes'],
+  'symbol-shaped_pupils': ['symbol_shaped_pupils'],
   violet_eyes: ['purple_eyes'],
   black_horns: ['horns'],
   demon_horns: ['horns'],
@@ -609,7 +624,9 @@ const TAG_ALIASES = {
 }
 
 function normalizeTag(value) {
-  return String(value ?? '').trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '_').replace(/-/g, '_')
+  const normalized = String(value ?? '').trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '_').replace(/-/g, '_')
+  // Booru uses a hyphen here; retain existing friendly hyphen normalization for other tags.
+  return normalized === 'symbol_shaped_pupils' ? 'symbol-shaped_pupils' : normalized
 }
 
 export function extractFeatureTags(features, explicitTags) {
@@ -625,7 +642,7 @@ export function extractFeatureTags(features, explicitTags) {
     // Allow callers to pass bare English Booru tags in the feature text.
     for (const token of text.split(/[\s,，、;；/|]+/)) {
       const clean = stripQuotes(token).replace(/[,，。.;；]+$/g, '')
-      if (/^[a-zA-Z][a-zA-Z0-9_()]*[_()][a-zA-Z0-9_()]*$/.test(clean)) {
+      if (/^[a-zA-Z][a-zA-Z0-9_()\-]*[_()][a-zA-Z0-9_()\-]*$/.test(clean)) {
         tags.push(normalizeTag(clean.replace(/[()]/g, (ch) => ch)))
       }
     }
@@ -643,30 +660,32 @@ function pruneRedundant(tags) {
   const specific = {
     horns: ['dragon_horns', 'black_horns', 'demon_horns'],
     wings: ['bat_wings', 'dragon_wings', 'demon_wings', 'angel_wings', 'blue_wings', 'black_wings', 'white_wings', 'red_wings', 'purple_wings'],
-    tail: ['dragon_tail'],
+    tail: ['dragon_tail', 'fox_tail', 'mechanical_tail'],
   }
   for (const [generic, list] of Object.entries(specific)) {
     if (out.includes(generic) && list.some((t) => out.includes(t))) out = out.filter((t) => t !== generic)
   }
   if (out.includes('twintails')) out = out.filter((t) => t !== 'ponytail')
+  if (out.includes('drill_hair')) out = out.filter((t) => t !== 'curly_hair')
   if (out.includes('black_horns') && (out.includes('demon_horns') || out.includes('dragon_horns'))) {
     out = out.filter((t) => t !== 'black_horns')
   }
   return out
 }
 
-function weightOf(tag) {
-  if (HARD_TAGS.has(tag)) return 3
+function isHard(tag, fixed = new Set()) { return HARD_TAGS.has(tag) || fixed.has(tag) }
+export function weightOf(tag, fixed = new Set()) {
+  if (isHard(tag, fixed)) return 3
   if (PRIMARY_TAGS.has(tag)) return 2
   if (DETAIL_TAGS.has(tag)) return 1.5
   if (SOFT_TAGS.has(tag)) return 0
   return 1.5
 }
 
-export function buildTiers(tags) {
-  const hard = tags.filter((t) => HARD_TAGS.has(t))
+export function buildTiers(tags, fixed = new Set()) {
+  const hard = tags.filter((t) => isHard(t, fixed))
   const primary = tags.filter((t) => PRIMARY_TAGS.has(t))
-  const nonSoft = tags.filter((t) => !SOFT_TAGS.has(t))
+  const nonSoft = tags.filter((t) => weightOf(t, fixed) > 0)
   const tiers = []
   const add = (name, list) => {
     const unique = [...new Set(list)]
@@ -677,20 +696,19 @@ export function buildTiers(tags) {
   add('全部固定特征', nonSoft)
   add('硬特征+发色瞳色', [...hard, ...primary])
   add('硬特征', hard)
-  if (!tiers.length) add('含换装/场景特征', tags)
   return tiers
 }
 
 // When the strict tag combinations return nothing, try two distinctive hard
 // features at a time (horn + wing, horn + tail, ...) instead of giving up.
-export function buildBroadTiers(tags) {
-  const hard = tags.filter((t) => HARD_TAGS.has(t))
+export function buildBroadTiers(tags, fixed = new Set()) {
+  const hard = tags.filter((t) => isHard(t, fixed))
   if (!hard.length) return []
   const pick = (order) => order.find((t) => hard.includes(t)) || ''
   const horn = pick(['dragon_horns', 'demon_horns', 'horns', 'black_horns'])
   const wing = pick(['dragon_wings', 'demon_wings', 'bat_wings', 'angel_wings', 'wings'])
-  const tail = pick(['dragon_tail', 'tail'])
-  const ear = pick(['horse_ears', 'animal_ears', 'cat_ears', 'fox_ears', 'wolf_ears', 'rabbit_ears', 'dog_ears', 'pointy_ears'])
+  const tail = pick(['dragon_tail', 'fox_tail', 'mechanical_tail', 'tail'])
+  const ear = pick(['mechanical_ears', 'horse_ears', 'animal_ears', 'cat_ears', 'fox_ears', 'wolf_ears', 'rabbit_ears', 'dog_ears', 'pointy_ears'])
   const halo = hard.includes('halo') ? 'halo' : ''
   const pairs = []
   const addPair = (a, b) => {
@@ -767,7 +785,7 @@ async function resolveCandidate(rawCandidate) {
   return { tag: '', note: '', error: `候选名没匹配到确定的角色标签（${raw}）`, suggestions: suggestions.slice(0, 5) }
 }
 
-async function verifyCandidate(tag, resolved, sampleLimit = 30) {
+async function verifyCandidate(tag, resolved, sampleLimit = 30, fixed = new Set()) {
   const posts = await safePosts([tag], sampleLimit)
   if (!posts.length) {
     return { tag, n: 0, coverage: 0, pct: {}, misses: [], partials: [], softStats: [], error: '标签存在但没取到作品样本' }
@@ -795,7 +813,7 @@ async function verifyCandidate(tag, resolved, sampleLimit = 30) {
   for (const tagName of resolved) {
     const ratio = (counts.get(tagName) || 0) / n
     pct[tagName] = ratio
-    const weight = weightOf(tagName)
+    const weight = weightOf(tagName, fixed)
     if (weight <= 0) {
       softStats.push({ tag: tagName, pct: ratio })
       continue
@@ -820,20 +838,20 @@ function pctText(ratio) {
   return `${Math.round((ratio || 0) * 100)}%`
 }
 
-function renderCandidate(candidate, index, source) {
+function renderCandidate(candidate, index, source, fixed = new Set()) {
   const lines = []
   const label = index === 0 ? '首选候选' : `候选 ${index + 1}`
   const coverage = pctText(candidate.coverage)
   const src = source === 'requested' ? '指定候选' : `标签库出现 ${candidate.count ?? '?'} 次`
   lines.push(`- ${label}：\`${candidate.tag}\`（${src}｜特征覆盖率 ${coverage}，样本 ${candidate.n} 张角色图）`)
   const items = Object.entries(candidate.pct || {})
-    .filter(([tag]) => !SOFT_TAGS.has(tag))
-    .sort((a, b) => (weightOf(b[0]) - weightOf(a[0])) || (b[1] - a[1]))
+    .filter(([tag]) => weightOf(tag, fixed) > 0)
+    .sort((a, b) => (weightOf(b[0], fixed) - weightOf(a[0], fixed)) || (b[1] - a[1]))
     .slice(0, 12)
     .map(([tag, ratio]) => `${tag} ${pctText(ratio)}`)
   if (items.length) lines.push(`  逐项核对：${items.join(' · ')}`)
   if (candidate.misses?.length) {
-    const hardMisses = candidate.misses.filter((m) => HARD_TAGS.has(m.tag) || PRIMARY_TAGS.has(m.tag))
+    const hardMisses = candidate.misses.filter((m) => isHard(m.tag, fixed) || PRIMARY_TAGS.has(m.tag))
     if (hardMisses.length) lines.push(`  ⚠ 对不上：${hardMisses.map((m) => `${m.tag} ${pctText(m.pct)}`).join('、')}（硬特征/发色瞳色不一致，谨慎）`)
     else lines.push(`  对不上：${candidate.misses.map((m) => `${m.tag} ${pctText(m.pct)}`).join('、')}`)
   }
@@ -864,12 +882,14 @@ async function runSearchCharacter({
   image = '',
   features = '',
   tags = [],
+  fixedTags = [],
   candidate = '',
   numres = 5,
   mode = 'auto',
 } = {}) {
-  const extracted = extractFeatureTags(features, tags)
-  const rawTags = extracted.length > 24 ? [...extracted].sort((a, b) => weightOf(b) - weightOf(a)).slice(0, 24) : extracted
+  const fixed = new Set((Array.isArray(fixedTags) ? fixedTags : [fixedTags]).map(normalizeTag).filter(Boolean))
+  const extracted = [...new Set([...extractFeatureTags(features, tags), ...fixed])]
+  const rawTags = extracted.length > 24 ? [...extracted].sort((a, b) => weightOf(b, fixed) - weightOf(a, fixed)).slice(0, 24) : extracted
   const lines = []
   lines.push('【二次元角色识别｜SauceNAO 图搜 + Safebooru 标签核对】')
   if (rawTags.length < extracted.length) lines.push('特征过多，优先保留 24 个高权重标签。')
@@ -919,6 +939,7 @@ async function runSearchCharacter({
   }
 
   const valid = validation.valid
+  if (fixed.size) lines.push(`【明确固定特征】${valid.filter((t) => fixed.has(t)).join(', ') || '（无有效固定标签）'}`)
   if (rawTags.length === 0) {
     lines.push('【特征标签】没给出固定特征标签。先看图抓：角/耳/翼/尾/光环/异色瞳/发型挑染/固定配饰，忽略圣诞帽、丝带这类可换装元素，再用中文写进 features（或直接传 tags）。')
   } else {
@@ -930,7 +951,7 @@ async function runSearchCharacter({
   let selected = null
   let queryNotes = []
   let selectedFromBroad = false
-  if (valid.length && !requestScope.getStore()?.signal.aborted) {
+  if (valid.some((tag) => weightOf(tag, fixed) > 0) && !requestScope.getStore()?.signal.aborted) {
     const runTiers = (tiers) => Promise.all(tiers.map(async (tier) => {
       try {
         const posts = await safePosts(tier.tags, mode === 'deep' ? 100 : 50)
@@ -939,12 +960,12 @@ async function runSearchCharacter({
         return { ...tier, posts: [], error: error?.message || String(error) }
       }
     }))
-    const tiers = buildTiers(valid).slice(0, 3)
+    const tiers = buildTiers(valid, fixed).slice(0, 3)
     const tierResults = await runTiers(tiers)
     selected = tierResults.find((r) => r.posts.length >= 3) || tierResults.find((r) => r.posts.length >= 1) || null
     let broadTried = []
     if (!selected && !requestScope.getStore()?.signal.aborted) {
-      broadTried = buildBroadTiers(valid)
+      broadTried = buildBroadTiers(valid, fixed)
       if (broadTried.length) {
         const broadResults = await runTiers(broadTried)
         selected = broadResults.find((r) => r.posts.length >= 3) || broadResults.find((r) => r.posts.length >= 1) || null
@@ -987,7 +1008,7 @@ async function runSearchCharacter({
   if (valid.length) {
     const verify = async (item, limit) => {
       try {
-        const result = await verifyCandidate(item.tag, valid, limit)
+        const result = await verifyCandidate(item.tag, valid, limit, fixed)
         return { ...item, ...result }
       } catch (error) {
         return { ...item, tag: item.tag, n: 0, coverage: 0, pct: {}, error: error?.message || String(error) }
@@ -1011,7 +1032,7 @@ async function runSearchCharacter({
   if (verifications.length) {
     lines.push('【候选核对｜按输入特征在该角色作品里的占比】')
     for (const [index, item] of verifications.entries()) {
-      lines.push(...renderCandidate(item, index, item.source))
+      lines.push(...renderCandidate(item, index, item.source, fixed))
     }
   } else if (selected && discoveredCharacters.length === 0) {
     lines.push('【候选核对】样本里没解析出角色标签，无法给出候选。')
@@ -1029,7 +1050,7 @@ async function runSearchCharacter({
     evidence.push(`指定候选 \`${requested.tag}\` 特征对不上，更支持标签库候选 \`${top.tag}\`（覆盖率 ${pctText(top.coverage)}）`)
   }
   if (top && top.n > 0) {
-    if (top.coverage >= 0.7 && top.n >= 10 && valid.filter((t) => weightOf(t) >= 2).length >= 3 && !top.misses.some((m) => HARD_TAGS.has(m.tag)) && (!second || top.coverage - second.coverage >= 0.12)) evidence.push(`首选 \`${top.tag}\` 的特征覆盖率 ${pctText(top.coverage)}，可作为高置信候选；仍建议用官方立绘/百科确认`)
+    if (top.coverage >= 0.7 && top.n >= 10 && valid.filter((t) => weightOf(t, fixed) >= 2).length >= 3 && !top.misses.some((m) => isHard(m.tag, fixed)) && (!second || top.coverage - second.coverage >= 0.12)) evidence.push(`首选 \`${top.tag}\` 的特征覆盖率 ${pctText(top.coverage)}，可作为高置信候选；仍建议用官方立绘/百科确认`)
     else if (top.coverage >= 0.45) evidence.push(`\`${top.tag}\` 特征覆盖率 ${pctText(top.coverage)}，只能算待定候选；样本过少、特征不充分、硬特征冲突或候选比分接近时，不应拍板。`)
     else evidence.push(`最高覆盖率仅 ${pctText(top.coverage)}，证据不足，不要落名字；补准角/翼/尾/配饰特征或换更清楚的图再查`)
   } else if (!sauce?.ok || sauce.top < 50) {

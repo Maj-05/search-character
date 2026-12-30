@@ -8,6 +8,7 @@ import {
   parseSauceJson,
   strongSourceLead,
   searchCharacter,
+  weightOf,
 } from '../src/character-search.js'
 
 test('中文固定特征映射为 Booru 标签，换装项保留为软特征', () => {
@@ -233,4 +234,66 @@ test('候选作品接口偶发 404 会重试，不把真实候选当成 0 样本
   assert.match(out, /首选候选：`retry_char_404`/)
   assert.match(out, /样本 12 张角色图/)
   assert.doesNotMatch(out, /核对失败/)
+})
+
+
+test('新增通用特征：机械结构、特殊瞳形、印记、发型和节日着装', () => {
+  const tags = extractFeatureTags('机械耳、机械尾、狐尾、第三只眼、条形码印记、竖瞳、特殊形状瞳孔、渐变发、多色发、螺旋卷发、魔女帽、浴衣、眼镜')
+  for (const key of ['mechanical_ears','mechanical_tail','fox_tail','third_eye','barcode','slit_pupils','symbol-shaped_pupils','gradient_hair','multicolored_hair','drill_hair','witch_hat','yukata','glasses']) assert.ok(tags.includes(key), key)
+  for (const key of ['tail','curly_hair','streaked_hair']) assert.ok(!tags.includes(key), key)
+  assert.deepEqual(extractFeatureTags('symbol-shaped_pupils', ['symbol_shaped_pupils']), ['symbol-shaped_pupils'])
+  for (const key of ['witch_hat','yukata','glasses','santa_hat','bow']) assert.equal(weightOf(key), 0)
+  assert.equal(weightOf('mechanical_ears'), 3)
+  assert.equal(weightOf('drill_hair'), 2)
+})
+
+test('当且仅当显式确认固定，眼镜才参与硬特征检索；纯换装不识别', () => {
+  const tags = extractFeatureTags('银白长发、异色瞳、呆毛、猫耳、圣诞帽、蝴蝶结、眼镜')
+  const defaultTiers = buildTiers(tags)
+  for (const tier of defaultTiers) {
+    for (const soft of ['santa_hat','bow','glasses']) assert.ok(!tier.tags.includes(soft))
+  }
+  const fixed = new Set(['glasses'])
+  assert.equal(weightOf('glasses', fixed), 3)
+  assert.ok(buildTiers(tags, fixed).at(-1).tags.includes('glasses'))
+  assert.deepEqual(buildTiers(['glasses','santa_hat','bow']), [])
+})
+
+test('候选硬特征冲突，即使覆盖率高也拒绝高置信度', async (t) => {
+  const candidate = 'conflict_demo_(fixture)'
+  const keys = ['purple_hair','heterochromia','slit_pupils','ahoge','streaked_hair','bat_wings']
+  t.mock.method(globalThis,'fetch',async (url) => {
+    const u = new URL(url)
+    assert.equal(u.hostname, 'safebooru.org')
+    if (u.searchParams.get('s') === 'tag') {
+      const tag = u.searchParams.get('name')
+      return new Response('<tags><tag name="' + tag + '" type="' + (tag === candidate ? 4 : 0) + '" count="100"/></tags>')
+    }
+    if (u.searchParams.get('tags') !== candidate) return new Response('[]')
+    return new Response(JSON.stringify(Array.from({length:20},() => ({tags: candidate + ' ' + keys.slice(0,-1).join(' ')}))))
+  })
+  const out = await searchCharacter({ mode:'character', features:'紫发、异色瞳、竖瞳、呆毛、挑染、蝠翼', candidate })
+  assert.match(out, /特征覆盖率 79%/)
+  assert.match(out, /bat_wings 0%/)
+  assert.doesNotMatch(out, /可作为高置信候选/)
+  assert.match(out, /只能算待定候选/)
+})
+
+test('显式固定眼镜作为硬特征，缺失时不允许高置信候选', async (t) => {
+  const candidate = 'fixed_glasses_demo_(fixture)'
+  t.mock.method(globalThis,'fetch',async (url) => {
+    const u = new URL(url)
+    if (u.searchParams.get('s') === 'tag') {
+      const tag = u.searchParams.get('name')
+      return new Response('<tags><tag name="' + tag + '" type="' + (tag === candidate ? 4 : 0) + '" count="100"/></tags>')
+    }
+    if (u.searchParams.get('tags') !== candidate) return new Response('[]')
+    return new Response(JSON.stringify(Array.from({length:20},() => ({tags: candidate + ' purple_hair heterochromia slit_pupils ahoge streaked_hair'}))))
+  })
+  const out = await searchCharacter({ mode:'character', features:'紫发、异色瞳、竖瞳、呆毛、挑染', fixedTags:['glasses'], candidate })
+  assert.match(out, /明确固定特征.*glasses/)
+  assert.match(out, /glasses 0%/)
+  assert.doesNotMatch(out, /可作为高置信候选/)
+  const soft = await searchCharacter({ mode:'character', features:'紫发、异色瞳、竖瞳、呆毛、挑染、眼镜', candidate })
+  assert.match(soft, /可作为高置信候选/)
 })
