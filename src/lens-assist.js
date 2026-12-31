@@ -1,4 +1,5 @@
 import { searchCharacter } from './character-search.js'
+import { searchLensLive } from './lens-live.js'
 
 export const LENS_HOME = 'https://www.google.com/'
 const MATCH_TYPES = { exact: '完全匹配', partial: '局部匹配', similar: '视觉相似', unknown: '待核实' }
@@ -23,10 +24,20 @@ function clean(value, max = 400) {
  * supported browser to view actual results and supplies observations here.
  * No image paths, browser credentials, or session URLs are accepted. */
 export async function searchCharacterLens({
-  goal = 'character', browserStatus = 'pending', sourceUrl = '', referenceUrl = '',
+  image = '', goal = 'character', browserStatus = 'pending', sourceUrl = '', referenceUrl = '',
   matchType = 'unknown', characterName = '', work = '', candidate = '', features = '',
   tags = [], verify
 } = {}) {
+  if (image) {
+    try { return await searchLensLive({ image, goal }) }
+    catch (error) {
+      return [
+        '【Google Lens 自动检索】',
+        '状态：自动检索失败：' + clean(error?.message || String(error), 300),
+        '没有读到真实结果，不能据此确认角色或来源。可检查服务器浏览器/网络，或改用已有 search_character 做特征核对。',
+      ].join('\n')
+    }
+  }
   const lines = ['【Google Lens｜免 Key 网页辅助】']
   if (!GOALS.has(goal) || !STATES.has(browserStatus)) return lines.concat('参数无效：请指定检索目标和真实网页状态。').join('\n')
   const isLegacy = browserStatus === 'pending' && Boolean(sourceUrl)
