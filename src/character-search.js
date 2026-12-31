@@ -321,7 +321,7 @@ const postCache = new TtlCache(256, 30 * 60 * 1000)
 
 function decodeXml(value) {
   return String(value)
-    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&apos;|&#0*39;|&#x0*27;/gi, "'")
     .replace(/&quot;|&#34;/g, '"')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -437,7 +437,7 @@ const TAG_RULES = [
   { re: /银白|银发|白发|白毛|雪白.{0,2}发|白色.{0,2}发|white\s*hair|silver\s*hair/i, tags: ['white_hair'] },
   { re: /灰发|灰白.{0,2}发|grey\s*hair|gray\s*hair/i, tags: ['grey_hair'] },
   { re: /金发|金色.{0,2}发|blonde\s*hair|blond\s*hair/i, tags: ['blonde_hair'] },
-  { re: /棕发|褐色.{0,2}发|茶发|brown\s*hair/i, tags: ['brown_hair'] },
+  { re: /棕发|棕色.{0,2}发|褐色.{0,2}发|茶发|brown\s*hair/i, tags: ['brown_hair'] },
   { re: /黑发(?!夹|饰|卡|带|绳|圈|箍|簪)|黑色.{0,2}发|black\s*hair/i, tags: ['black_hair'] },
   { re: /红发(?!夹|饰|卡|带|绳|圈|箍|簪)|红色.{0,2}发|red\s*hair/i, tags: ['red_hair'] },
   { re: /粉发|粉色.{0,2}发|pink\s*hair/i, tags: ['pink_hair'] },
@@ -638,6 +638,29 @@ export function extractFeatureTags(features, explicitTags) {
   return pruneRedundant([...new Set(tags)])
 }
 
+// Optional ambiguous observations must never become AND filters or hard misses.
+export function splitFeatureEvidence(features, tags, uncertainTags) {
+  const fixed = []
+  const uncertain = []
+  const uncertainMarker = /(?:疑似|可能|不确定|看不清|大概|或许|像是|不太确定|maybe|possibly|uncertain|\?)/i
+  const mixedEye = /(?:蓝紫|紫蓝|蓝灰|灰蓝|紫灰|灰紫)(?:色)?(?:眼睛|眼|瞳孔|瞳|眸)/
+  const clauses = String(features ?? '').split(/[，,、；;。\n]+/).map(s => s.trim()).filter(Boolean)
+  for (const clause of clauses) {
+    const observed = extractFeatureTags(clause, [])
+    if (uncertainMarker.test(clause) || mixedEye.test(clause)) uncertain.push(...observed)
+    else fixed.push(...observed)
+  }
+  fixed.push(...extractFeatureTags('', tags))
+  uncertain.push(...extractFeatureTags('', uncertainTags))
+  // Purple and violet are interchangeable in the source tag vocabulary.
+  const canonical = t => t === 'purple_eyes' ? 'violet_eyes' : t
+  const low = new Set(uncertain.map(canonical))
+  return {
+    fixed: pruneRedundant([...new Set(fixed)].filter(t => !low.has(canonical(t)))),
+    uncertain: pruneRedundant([...new Set(uncertain)]),
+  }
+}
+
 function pruneRedundant(tags) {
   let out = [...tags]
   const specific = {
@@ -648,6 +671,8 @@ function pruneRedundant(tags) {
   for (const [generic, list] of Object.entries(specific)) {
     if (out.includes(generic) && list.some((t) => out.includes(t))) out = out.filter((t) => t !== generic)
   }
+  if (out.includes('twin_braids')) out = out.filter((t) => t !== 'braids' && t !== 'braid')
+  if (out.includes('violet_eyes')) out = out.filter((t) => t !== 'purple_eyes')
   if (out.includes('twintails')) out = out.filter((t) => t !== 'ponytail')
   if (out.includes('black_horns') && (out.includes('demon_horns') || out.includes('dragon_horns'))) {
     out = out.filter((t) => t !== 'black_horns')
@@ -774,7 +799,7 @@ async function verifyCandidate(tag, resolved, sampleLimit = 30) {
   }
   const counts = new Map(resolved.map((t) => [t, 0]))
   for (const post of posts) {
-    const set = new Set(String(post?.tags || '').split(/\s+/).filter(Boolean))
+    const set = new Set(String(post?.tags || '').split(/\s+/).filter(Boolean).map(decodeXml))
     for (const tagName of resolved) {
       if (set.has(tagName)) {
         counts.set(tagName, (counts.get(tagName) || 0) + 1)
@@ -825,7 +850,7 @@ function renderCandidate(candidate, index, source) {
   const label = index === 0 ? '首选候选' : `候选 ${index + 1}`
   const coverage = pctText(candidate.coverage)
   const src = source === 'requested' ? '指定候选' : `标签库出现 ${candidate.count ?? '?'} 次`
-  lines.push(`- ${label}：\`${candidate.tag}\`（${src}｜特征覆盖率 ${coverage}，样本 ${candidate.n} 张角色图）`)
+  lines.push(`- ${label}：\`${decodeXml(candidate.tag)}\`（${src}｜特征覆盖率 ${coverage}，样本 ${candidate.n} 张角色图）`)
   const items = Object.entries(candidate.pct || {})
     .filter(([tag]) => !SOFT_TAGS.has(tag))
     .sort((a, b) => (weightOf(b[0]) - weightOf(a[0])) || (b[1] - a[1]))
@@ -864,14 +889,17 @@ async function runSearchCharacter({
   image = '',
   features = '',
   tags = [],
+  uncertainTags = [],
   candidate = '',
   numres = 5,
   mode = 'auto',
 } = {}) {
-  const extracted = extractFeatureTags(features, tags)
+  const featureEvidence = splitFeatureEvidence(features, tags, uncertainTags)
+  const extracted = featureEvidence.fixed
   const rawTags = extracted.length > 24 ? [...extracted].sort((a, b) => weightOf(b) - weightOf(a)).slice(0, 24) : extracted
   const lines = []
   lines.push('【二次元角色识别｜SauceNAO 图搜 + Safebooru 标签核对】')
+  if (featureEvidence.uncertain.length && mode !== 'source') lines.push(`【不确定特征】${featureEvidence.uncertain.join(', ')}（仅提示，不参与筛选、覆盖率或冲突）`)
   if (rawTags.length < extracted.length) lines.push('特征过多，优先保留 24 个高权重标签。')
 
   // Stage 1: reverse image search and tag validation run concurrently.
@@ -915,7 +943,7 @@ async function runSearchCharacter({
       lines.push(`可能的名字：${requested.suggestions.map((s) => s.label).join('；')}（可把对应英文 tag 传给 candidate）`)
     }
   } else if (requested.tag) {
-    lines.push(`【指定候选】\`${requested.tag}\`（${requested.note}）`)
+    lines.push(`【指定候选】\`${decodeXml(requested.tag)}\`（${requested.note}）`)
   }
 
   const valid = validation.valid
@@ -1026,11 +1054,11 @@ async function runSearchCharacter({
   if (requestScope.getStore()?.signal.aborted) evidence.push('已达全局检索时间预算；以下为已完成的证据，不代表查遍所有来源')
   if (sauce?.ok && sauce.top >= 60) evidence.push('SauceNAO 有强命中，先看上面的标题/来源')
   if (requested.tag && top && top.tag !== requested.tag && top.n > 0 && top.coverage >= 0.45) {
-    evidence.push(`指定候选 \`${requested.tag}\` 特征对不上，更支持标签库候选 \`${top.tag}\`（覆盖率 ${pctText(top.coverage)}）`)
+    evidence.push(`指定候选 \`${decodeXml(requested.tag)}\` 特征对不上，更支持标签库候选 \`${decodeXml(top.tag)}\`（覆盖率 ${pctText(top.coverage)}）`)
   }
   if (top && top.n > 0) {
-    if (top.coverage >= 0.7 && top.n >= 10 && valid.filter((t) => weightOf(t) >= 2).length >= 3 && !top.misses.some((m) => HARD_TAGS.has(m.tag)) && (!second || top.coverage - second.coverage >= 0.12)) evidence.push(`首选 \`${top.tag}\` 的特征覆盖率 ${pctText(top.coverage)}，可作为高置信候选；仍建议用官方立绘/百科确认`)
-    else if (top.coverage >= 0.45) evidence.push(`\`${top.tag}\` 特征覆盖率 ${pctText(top.coverage)}，只能算待定候选；样本过少、特征不充分、硬特征冲突或候选比分接近时，不应拍板。`)
+    if (top.coverage >= 0.7 && top.n >= 10 && valid.filter((t) => weightOf(t) >= 2).length >= 3 && !top.misses.some((m) => HARD_TAGS.has(m.tag)) && (!second || top.coverage - second.coverage >= 0.12)) evidence.push(`首选 \`${decodeXml(top.tag)}\` 的特征覆盖率 ${pctText(top.coverage)}，可作为高置信候选；仍建议用官方立绘/百科确认`)
+    else if (top.coverage >= 0.45) evidence.push(`\`${decodeXml(top.tag)}\` 特征覆盖率 ${pctText(top.coverage)}，只能算待定候选；样本过少、特征不充分、硬特征冲突或候选比分接近时，不应拍板。`)
     else evidence.push(`最高覆盖率仅 ${pctText(top.coverage)}，证据不足，不要落名字；补准角/翼/尾/配饰特征或换更清楚的图再查`)
   } else if (!sauce?.ok || sauce.top < 50) {
     evidence.push('图搜没有可靠命中，标签库也没给出可核对候选：不要硬套名字；可以补充更具体的固定特征再查，或改用百科/官方图人工核对')
