@@ -366,3 +366,53 @@ test('高频普通标签不挤掉带作品限定的角色标签', async (t) => {
   assert.ok(queried.includes(names[0])&&queried.includes(names[1]))
   assert.ok(queried.filter(n=>n.startsWith('perf_priority_noise_')).length<18)
 })
+
+test('普通人类角色严格特征无命中时，优先以稀有组合发现；仍按全部标签核对', async (t) => {
+  const traits = ['blue_hair','gradient_hair','drill_hair','ahoge']
+  const hero = 'rare_combo_human_(work)'
+  const calls = []
+  t.mock.method(globalThis,'fetch',async url => {
+    const u = new URL(url)
+    const name = u.searchParams.get('name')
+    if(u.searchParams.get('s') === 'tag') {
+      const counts = {blue_hair:100000,gradient_hair:500,drill_hair:100,ahoge:10000}
+      return new Response(`<tag name="${name}" type="${name===hero?4:0}" count="${counts[name]||100}"/>`)
+    }
+    const q = u.searchParams.get('tags')
+    calls.push(q)
+    if (q===traits.join(' ') || q==='blue_hair gradient_hair') return new Response('[]')
+    if (q===hero || (q.includes('drill_hair') && q.includes('gradient_hair'))) {
+      return new Response(JSON.stringify(Array.from({length:20},()=>({tags:hero+' '+traits.join(' ')}))))
+    }
+    return new Response('[]')
+  })
+  const out = await searchCharacter({tags:traits, mode:'character', stats:true})
+  assert.match(out,/稀有固定特征组合/)
+  assert.match(out,/首选候选：`rare_combo_human_\(work\)`/)
+  assert.match(out,/特征覆盖率 100%/)
+  assert.equal(calls.filter(q=>q!==hero).length,3)
+})
+
+test('持续404不能缓存为标签不存在', async t => {
+  let count=0
+  const tag='persistent_404_tag_uncached'
+  t.mock.method(globalThis,'fetch',async url=>{
+    const u=new URL(url)
+    if(u.searchParams.get('s')==='tag'){
+      count++
+      return count<=3?new Response('',{status:404}):new Response(`<tag name="${tag}" type="0" count="20"/>`)
+    }
+    return new Response('[]')
+  })
+  const first=await searchCharacter({tags:[tag],mode:'character'})
+  assert.match(first,/未能核验标签/)
+  assert.doesNotMatch(first,/标签库未收录/)
+  const second=await searchCharacter({tags:[tag],mode:'character'})
+  assert.match(second,new RegExp('【特征标签】'+tag))
+  assert.equal(count,4)
+})
+
+test('渐变发、挑染和螺旋卷区分，避免重复普通卷发', () => {
+  assert.deepEqual(new Set(extractFeatureTags('渐变发、螺旋卷发、竖瞳',[])),new Set(['gradient_hair','drill_hair','slit_pupils']))
+  assert.deepEqual(extractFeatureTags('挑染',[]),['streaked_hair'])
+})

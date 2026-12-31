@@ -346,12 +346,8 @@ async function safeTagInfo(rawTag) {
       const message = error?.message || ''
       if (/HTTP 404/.test(message)) {
         // Safebooru also answers 404 when the tag endpoint is briefly throttled.
-        // Only treat it as "missing" after the same retry budget as the old path.
-        if (attempt >= 2) {
-          const miss = { exists: false, name: tag }
-          tagInfoCache.set(tag, miss)
-          return miss
-        }
+        // A repeated HTTP error is unavailable, not proof of a missing tag.
+        if (attempt >= 2) throw error
       } else if (attempt >= 1 || !/^HTTP 5\d\d$/.test(message)) {
         // 403/429 already opened the per-request circuit breaker; do not retry.
         throw error
@@ -450,7 +446,9 @@ const TAG_RULES = [
   { re: /蓝发(?!夹|饰|卡|带|绳|圈|箍|簪)|蓝色.{0,2}发|blue\s*hair/i, tags: ['blue_hair'] },
   { re: /绿发|绿色.{0,2}发|green\s*hair/i, tags: ['green_hair'] },
   { re: /橙发|橙色.{0,2}发|orange\s*hair/i, tags: ['orange_hair'] },
-  { re: /渐变发|挑染|streaked\s*hair/i, tags: ['streaked_hair'] },
+  { re: /挑染|发色挑染|streaked\s*hair/i, tags: ['streaked_hair'] },
+  { re: /渐变发|渐变色头发|发色渐变|gradient\s*hair/i, tags: ['gradient_hair'] },
+  { re: /双色发|多色发|多彩发|multicolored\s*hair/i, tags: ['multicolored_hair'] },
   // eyes
   { re: /蓝(?:眼|瞳|眸)|蓝色.{0,2}(?:眼睛|眼|瞳)|蓝眸|blue\s*eyes?/i, tags: ['blue_eyes'] },
   { re: /青(?:蓝)?(?:眼|瞳|眸)|aqua\s*eyes?/i, tags: ['aqua_eyes'] },
@@ -461,6 +459,7 @@ const TAG_RULES = [
   { re: /绿(?:眼|瞳|眸)|绿色.{0,2}(?:眼睛|眼|瞳)|green\s*eyes?/i, tags: ['green_eyes'] },
   { re: /蓝.{0,2}黄|黄.{0,2}蓝/, tags: ['blue_eyes', 'yellow_eyes'] },
   { re: /异色瞳|异色眼|heterochromia/i, tags: ['heterochromia'] },
+  { re: /竖瞳|竖形瞳孔|slit\s*pupils?/i, tags: ['slit_pupils'] },
   { re: /渐变瞳|gradient\s*eyes?/i, tags: ['gradient_eyes'] },
   // hair structure
   { re: /长发|长直发|披肩发|及腰|long\s*hair/i, tags: ['long_hair'] },
@@ -470,6 +469,7 @@ const TAG_RULES = [
   { re: /麻花辫|辫子|braids?/i, tags: ['braids'] },
   { re: /单马尾|马尾|ponytail|pony\s*tail/i, tags: ['ponytail'] },
   { re: /呆毛|ahoge/i, tags: ['ahoge'] },
+  { re: /螺旋卷发|钻头卷发|钻头发型|drill\s*hair/i, tags: ['drill_hair'] },
   { re: /卷发|波浪发|大波浪|curly\s*hair|wavy\s*hair/i, tags: ['curly_hair'] },
   { re: /直发|straight\s*hair/i, tags: ['straight_hair'] },
   { re: /姬发式|公主切|hime\s*cut/i, tags: ['hime_cut'] },
@@ -554,14 +554,14 @@ const HARD_TAGS = new Set([
   'dragon_girl', 'demon_girl', 'succubus', 'angel', 'elf', 'vampire', 'mermaid',
 ])
 const PRIMARY_TAGS = new Set([
-  'white_hair', 'silver_hair', 'grey_hair', 'blonde_hair', 'brown_hair', 'black_hair',
+  'white_hair', 'silver_hair', 'grey_hair', 'blonde_hair', 'brown_hair', 'black_hair', 'multicolored_hair', 'slit_pupils',
   'red_hair', 'pink_hair', 'purple_hair', 'blue_hair', 'green_hair', 'orange_hair', 'aqua_hair', 'gradient_hair',
   'blue_eyes', 'aqua_eyes', 'red_eyes', 'pink_eyes', 'purple_eyes', 'violet_eyes', 'yellow_eyes', 'green_eyes',
   'orange_eyes', 'brown_eyes', 'grey_eyes', 'black_eyes', 'gradient_eyes',
 ])
 const DETAIL_TAGS = new Set([
   'long_hair', 'short_hair', 'twintails', 'ponytail', 'twin_braids', 'braids', 'ahoge', 'streaked_hair',
-  'curly_hair', 'straight_hair', 'hime_cut', 'blunt_bangs', 'crown', 'hair_ornament', 'hair_flower',
+  'curly_hair', 'drill_hair', 'straight_hair', 'hime_cut', 'blunt_bangs', 'crown', 'hair_ornament', 'hair_flower',
   'eyepatch', 'mole_under_eye', 'tattoo', 'scar', 'mask', 'glasses', 'earrings', 'collar', 'choker',
   'name_tag', 'bell', 'blue_wings', 'black_wings', 'white_wings', 'red_wings', 'purple_wings',
 ])
@@ -676,6 +676,7 @@ function pruneRedundant(tags) {
   for (const [generic, list] of Object.entries(specific)) {
     if (out.includes(generic) && list.some((t) => out.includes(t))) out = out.filter((t) => t !== generic)
   }
+  if (out.includes('drill_hair')) out = out.filter(t => t !== 'curly_hair')
   if (out.includes('twin_braids')) out = out.filter((t) => t !== 'braids' && t !== 'braid')
   if (out.includes('violet_eyes')) out = out.filter((t) => t !== 'purple_eyes')
   if (out.includes('twintails')) out = out.filter((t) => t !== 'ponytail')
@@ -739,6 +740,24 @@ export function buildBroadTiers(tags) {
   addPair(wing, ear)
   if (!pairs.length && hard.length >= 2) pairs.push({ name: '宽松硬特征', tags: hard.slice(0, 2) })
   return pairs.slice(0, 4)
+}
+
+// A normal human character may have no horns, ears or other hard traits.
+// Use existing tag counts (no additional requests) to relax an over-specific
+// combination before it degenerates into an extremely broad one-tag query.
+export function buildAdaptiveTiers(tags, counts = {}) {
+  const fixed = tags.filter(t => !SOFT_TAGS.has(t))
+  if (fixed.length < 3 || fixed.filter(t => HARD_TAGS.has(t)).length > 1) return []
+  const ranked = [...fixed].sort((a,b) => {
+    const rarity = t => Math.log10(Math.max(1, Number(counts[t]) || 100000)) - weightOf(t) * 0.4
+    return rarity(a) - rarity(b) || fixed.indexOf(a) - fixed.indexOf(b)
+  }).slice(0, 4)
+  const groups = ranked.length === 4
+    ? [[0,1,2],[0,1,3],[0,2,3],[1,2,3]]
+    : [[0,1],[0,2],[1,2]]
+  return groups.slice(0, 4).map(group => ({
+    name: '稀有固定特征组合', tags: group.map(i => ranked[i]),
+  }))
 }
 
 function aggregateTags(posts) {
@@ -935,11 +954,11 @@ async function runSearchCharacter({
     return [...lines, ...renderSauce(sauce), '【判断】仅查询原图来源线索，未核对角色身份。'].join('\n')
   }
   const validationTask = (async () => {
-    if (!rawTags.length) return { valid: [], invalid: [], unavailable: [] }
+    if (!rawTags.length) return { valid: [], invalid: [], unavailable: [], counts: {} }
     const checked = await mapLimit(rawTags, 4, async (tag) => {
       try {
         const info = await safeTagInfo(tag)
-        return { tag, exists: Boolean(info.exists) }
+        return { tag, exists: Boolean(info.exists), count: info.count }
       } catch (error) {
         return { tag, exists: false, error: error?.message || String(error) }
       }
@@ -948,6 +967,7 @@ async function runSearchCharacter({
       valid: checked.filter((x) => x.exists).map((x) => x.tag),
       invalid: checked.filter((x) => !x.exists && !x.error).map((x) => x.tag),
       unavailable: checked.filter((x) => x.error).map((x) => x.tag),
+      counts: Object.fromEntries(checked.filter(x => x.exists).map(x => [x.tag,x.count])),
     }
   })()
   const sauce = await sauceTask
@@ -1004,7 +1024,13 @@ async function runSearchCharacter({
       }
       return sparse
     }
-    selected = await runTiers(buildTiers(valid).slice(0, 3))
+    const baseTiers = buildTiers(valid).slice(0, 3)
+    const adaptive = buildAdaptiveTiers(valid, validation.counts)
+    // Preserve the precise existing tiers, but postpone a one-tag fallback.
+    // Query deduplication in runTiers also covers adaptive combinations.
+    const precise = adaptive.length ? baseTiers.filter(t => t.tags.length > 1) : baseTiers
+    const broadSingle = adaptive.length ? baseTiers.filter(t => t.tags.length === 1) : []
+    selected = await runTiers([...precise, ...adaptive, ...broadSingle])
     if (!selected && !requestScope.getStore()?.signal.aborted) {
       selected = await runTiers(buildBroadTiers(valid))
       if (selected) selectedFromBroad = true
