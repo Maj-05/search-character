@@ -19,7 +19,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 export function findBrowserExecutable(env = process.env) {
   const override = env.SEARCH_CHARACTER_BROWSER || env.LENS_BROWSER_PATH
   const candidates = []
-  if (override) candidates.push(override)
+  if (override) {
+    try { return fs.statSync(override).isFile() ? override : '' } catch { return '' }
+  }
   if (process.platform === 'win32') {
     const roots = [env['ProgramFiles(x86)'], env.ProgramFiles, env.LOCALAPPDATA].filter(Boolean)
     for (const root of roots) {
