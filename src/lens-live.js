@@ -319,7 +319,7 @@ async function resolveOneGoto(href, cookieHeader = '') {
 async function resolveViaNewTab(cdp, href, timeoutMs = 8000) {
   let targetId = ''
   try {
-    const created = await cdp.send('Target.createTarget', { url: href, background: true })
+    const created = await cdp.send('Target.createTarget', { url: href })
     targetId = created.targetId
     if (!targetId) return ''
     const deadline = Date.now() + timeoutMs
@@ -329,6 +329,7 @@ async function resolveViaNewTab(cdp, href, timeoutMs = 8000) {
       const info = (tabs.targetInfos || []).find((t) => t.targetId === targetId)
       if (!info) return ''
       const url = info.url || ''
+      if (process.env.LENS_DEBUG) console.error('[lens-live] tab', href.slice(-14), '=>', url.slice(0, 130))
       if (!url || /^about:blank/.test(url) || /\/goto\?url=/.test(url)) continue
       if (/^chrome-error:/.test(url)) return ''
       try {
