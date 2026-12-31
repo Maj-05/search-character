@@ -37,6 +37,7 @@ export function apply(ctx) {
         },
         uncertainTags: { type: 'array', items: { type: 'string' }, description: '不确定标签（如模糊的瞳色），仅备注，不参与查询、覆盖率或冲突；与固定标签重复时以不确定为准' },
         candidate: str('已想到的候选角色名或标准标签（如 "hina_(blue_archive)" / "空崎日奈"）；传入后会单独拉该角色的作品逐项核对特征'),
+        stats: { type: 'boolean', description: '可选，输出真实请求次数、缓存命中和耗时' },
         numres: num('SauceNAO 返回条数，默认 5'),
         mode: { type: 'string', enum: ['auto', 'source', 'character', 'deep'], description: 'auto 默认；source 只找原图来源；character 只做角色标签核对；deep 深度核对。找图源不等于认出角色。' },
       },
