@@ -8,12 +8,15 @@
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import tls from 'node:tls'
 import { loadImage } from './character-search.js'
 
-export const LENS_LIVE_URL = 'https://www.google.com/?olud=&hl=zh-CN'
+export const LENS_LIVE_URL = process.env.LENS_LIVE_URL || 'https://www.google.com/?olud=&hl=zh-CN'
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0 Safari/537.36'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export function findBrowserExecutable(env = process.env) {
@@ -83,7 +86,7 @@ async function waitForCdp(port, proc, timeoutMs) {
 }
 
 class Cdp {
-  constructor(ws) { this.ws = ws; this.seq = 0; this.pending = new Map() }
+  constructor(ws) { this.ws = ws; this.seq = 0; this.pending = new Map(); this.events = [] }
   static async connect(url) {
     const ws = new WebSocket(url)
     await new Promise((resolve, reject) => {
@@ -95,7 +98,8 @@ class Cdp {
     ws.onmessage = (event) => {
       let msg
       try { msg = JSON.parse(event.data) } catch { return }
-      if (!msg.id || !cdp.pending.has(msg.id)) return
+      if (!msg.id) { cdp.events.push(msg); return }
+      if (!cdp.pending.has(msg.id)) return
       const p = cdp.pending.get(msg.id)
       cdp.pending.delete(msg.id)
       msg.error ? p.reject(new Error(msg.error.message || JSON.stringify(msg.error))) : p.resolve(msg.result)
@@ -148,9 +152,13 @@ const SNAPSHOT_EXPR = `(() => {
     }
     ai = norm(value).replace(/^AI 概览\\s*/, '');
   }
-  const items = [...new Set(
-    [...document.querySelectorAll('a[href*="/goto?url="]')].map((a) => norm(a.innerText || '')).filter(Boolean)
-  )];
+  const items = [];
+  const seen = new Set();
+  for (const a of document.querySelectorAll('a[href*="/goto?url="]')) {
+    const text = norm(a.innerText || '');
+    const href = a.href || '';
+    if (text && !seen.has(text + '\\n' + href)) { seen.add(text + '\\n' + href); items.push({ text, href }); }
+  }
   return JSON.stringify({
     title: document.title || '',
     url: location.href,
@@ -189,8 +197,17 @@ export function buildLensReport(captured, { goal = 'character' } = {}) {
     lines.push('目标：找原图 / 完全匹配。')
     lines.push('页面文字（节选）：' + text.replace(/\s+/g, ' ').slice(0, 2400))
     if (items.length) {
-      lines.push('页面条目：')
-      items.slice(0, 15).forEach((x, i) => lines.push(`${i + 1}. ${String(x).replace(/\s+/g, ' ').slice(0, 180)}`))
+      lines.push(captured?.itemsKind === 'visual'
+        ? '未找到完全匹配；以下是外观匹配条目（不是原图来源；真实链接可直接打开）：'
+        : '来源条目（真实链接可直接打开）：')
+      items.slice(0, 15).forEach((x, i) => {
+        const label = typeof x === 'string' ? x : x?.text || ''
+        const link = typeof x === 'object' ? x?.url || '' : ''
+        lines.push(`${i + 1}. ${String(label).replace(/\s+/g, ' ').slice(0, 180)}`)
+        if (link) lines.push(`   ${link}`)
+      })
+      const unresolved = items.some((x) => x && typeof x === 'object' && x.href && !x.url)
+      if (unresolved) lines.push('注：部分条目的 Google 跳转页不直接返回网址，真实 URL 没解析出来的只保留了标题。')
     }
     lines.push('注意：完全匹配页也只说明网页用了同一张图，仍需核对实际发布者；转载页不等于原作者。')
   } else {
@@ -199,11 +216,127 @@ export function buildLensReport(captured, { goal = 'character' } = {}) {
     else lines.push('页面没有 AI 概览，结果文字节选：' + text.replace(/\s+/g, ' ').slice(0, 1800))
     if (items.length) {
       lines.push('外观匹配 / 结果条目（页面标题，按 Google Lens 展示顺序）：')
-      items.slice(0, 18).forEach((x, i) => lines.push(`${i + 1}. ${String(x).replace(/\s+/g, ' ').slice(0, 180)}`))
+      items.slice(0, 18).forEach((x, i) => lines.push(`${i + 1}. ${String(typeof x === 'string' ? x : x?.text || '').replace(/\s+/g, ' ').slice(0, 180)}`))
     }
     lines.push('提醒：AI 概览是 Google 的识别或猜测，不一定正确；请结合条目里的角色名、作品名和来源交叉核对，不要把相似图当原图。')
   }
   return lines.join('\n')
+}
+
+function gotoViaProxy(urlStr, proxyStr, cookieHeader = '', timeoutMs = 7000) {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = (value) => { if (!done) { done = true; resolve(value) } }
+    try {
+      const u = new URL(urlStr)
+      const p = new URL(proxyStr)
+      const req = http.request({
+        hostname: p.hostname, port: Number(p.port) || 80, method: 'CONNECT',
+        path: `${u.hostname}:443`, headers: { Host: `${u.hostname}:443` }, timeout: timeoutMs,
+      })
+      req.on('connect', (res, socket) => {
+        if (res.statusCode !== 200) { socket.destroy(); finish(''); return }
+        const tlsSocket = tls.connect({ socket, servername: u.hostname }, () => {
+          const cookie = cookieHeader ? `Cookie: ${cookieHeader}\r\n` : ''
+          tlsSocket.write(`GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nUser-Agent: ${USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nReferer: https://www.google.com/\r\n${cookie}Connection: close\r\n\r\n`)
+        })
+        let buf = ''
+        tlsSocket.on('data', (chunk) => {
+          buf += chunk.toString('latin1')
+          if (buf.length > 20000) { tlsSocket.destroy(); finish(''); return }
+          const split = buf.indexOf('\r\n\r\n')
+          if (split < 0) return
+          const head = buf.slice(0, split)
+          const status = /^HTTP\/\d(?:\.\d)?\s+(\d+)/.exec(head)
+          const location = /\r\nlocation:\s*([^\r\n]+)/i.exec(head)
+          if (status && Number(status[1]) >= 300 && Number(status[1]) < 400 && location) {
+            let loc = location[1].trim()
+            try { loc = new URL(loc, urlStr).href } catch { loc = '' }
+            if (process.env.LENS_DEBUG) console.error('[lens-live] goto', status[1], '=>', String(loc).slice(0, 150))
+            finish(loc); tlsSocket.destroy()
+          } else if (status && Number(status[1]) >= 200) {
+            if (process.env.LENS_DEBUG) console.error('[lens-live] goto', status[1], '(JS/loading page, no Location)')
+            finish(''); tlsSocket.destroy()
+          }
+        })
+        tlsSocket.on('error', () => finish(''))
+        tlsSocket.on('timeout', () => { tlsSocket.destroy(); finish('') })
+      })
+      req.on('error', () => finish(''))
+      req.on('timeout', () => { req.destroy(); finish('') })
+      req.end()
+    } catch { finish('') }
+  })
+}
+
+async function resolveOneGoto(href, cookieHeader = '') {
+  const isGoogle = (u) => /(^|\.)google\.[a-z.]+$/i.test(u.hostname) || /(^|\.)gstatic\.com$/i.test(u.hostname)
+  const proxy = browserProxy()
+  let current = href
+  let final = ''
+  for (let hop = 0; hop < 4; hop++) {
+    let next = ''
+    if (proxy) next = await gotoViaProxy(current, proxy, cookieHeader)
+    if (!next && !proxy) {
+      try {
+        const res = await fetch(current, {
+          redirect: 'manual', signal: AbortSignal.timeout(6000),
+          headers: { 'User-Agent': USER_AGENT },
+        })
+        const loc = res.headers.get('location') || ''
+        if (loc) next = new URL(loc, current).href
+      } catch { /* ignore */ }
+    }
+    if (!next) break
+    let u
+    try { u = new URL(next, current) } catch { break }
+    if (!['http:', 'https:'].includes(u.protocol)) break
+    if (isGoogle(u)) { current = u.href; continue }
+    final = u.href
+    break
+  }
+  if (!final) return ''
+  try {
+    const u = new URL(final)
+    if (!['http:', 'https:'].includes(u.protocol) || isGoogle(u)) return ''
+    return u.href
+  } catch { return '' }
+}
+
+/**
+ * Resolve Google's /goto redirect links to their real public destinations.
+ * Prefers a plain redirect request (via the same proxy), without exporting
+ * browser cookies; falls back to a direct redirect check when no proxy is set.
+ */
+export async function resolveResultLinks(items, cdp = null) {
+  const targets = items.filter((x) => x && typeof x === 'object' && /\/goto\?url=/.test(x.href || '')).slice(0, 12)
+  if (!targets.length) return items
+  let cookieHeader = ''
+  if (cdp) {
+    try {
+      await cdp.send('Network.enable')
+      const all = await cdp.send('Network.getAllCookies')
+      cookieHeader = (all.cookies || [])
+        .filter((c) => /(^|\.)google\.com$/i.test(c.domain || ''))
+        .map((c) => `${c.name}=${c.value}`).join('; ')
+    } catch { /* cookie header is optional; public goto links still work */ }
+  }
+  const resolved = new Map()
+  const queue = [...targets]
+  const workers = Array.from({ length: 3 }, async () => {
+    while (queue.length) {
+      const x = queue.shift()
+      let real = await resolveOneGoto(x.href, cookieHeader)
+      if (real) resolved.set(x.href, real)
+      await sleep(150)
+    }
+  })
+  await Promise.all(workers)
+  if (process.env.LENS_DEBUG) {
+    console.error('[lens-live] links targets', targets.length, 'resolved', resolved.size)
+    for (const x of targets) console.error('[lens-live] link', resolved.has(x.href) ? 'OK' : '--', x.href.slice(0, 220))
+  }
+  return items.map((x) => (x && typeof x === 'object' && resolved.has(x.href)) ? { ...x, url: resolved.get(x.href) } : x)
 }
 
 /**
@@ -225,7 +358,7 @@ export async function searchLensLive({ image, goal = 'character', timeoutMs = 50
     await fsp.writeFile(uploadPath, loaded.buffer)
     const port = await getFreePort()
     const args = [
-      '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run',
+      '--headless=new', '--disable-gpu', '--no-first-run',
       '--no-default-browser-check', '--disable-background-networking', '--disable-sync',
       '--disable-extensions', '--mute-audio', '--window-size=1280,1600',
       `--user-data-dir=${profileDir}`, `--remote-debugging-port=${port}`,
@@ -287,6 +420,7 @@ export async function searchLensLive({ image, goal = 'character', timeoutMs = 50
       throw new Error('上传后没有等到 Lens 结果页面')
     }
     if (goal === 'source') {
+      const visualState = last
       const clicked = await cdp.evaluate(`(() => {
         const a = [...document.querySelectorAll('a')].find((e) => /^(完全匹配|Exact matches)$/.test((e.innerText || '').trim()));
         if (a) { a.click(); return true; }
@@ -306,9 +440,15 @@ export async function searchLensLive({ image, goal = 'character', timeoutMs = 50
             exact = state
           }
         }
-        if (exact) last = { ...last, text: exact.text, ai: '', items: exact.items }
-      }
+        if (exact) {
+          const exactHasResults = !/(找不到完全匹配|No exact matches)/.test(exact.text || '')
+          const exactItems = (exact.items || []).filter((x) => x && typeof x === 'object' && /\/goto\?url=/.test(x.href || ''))
+          if (exactHasResults && exactItems.length) last = { ...exact, ai: '', items: exactItems, itemsKind: 'exact' }
+          else last = { ...exact, ai: '', items: visualState.items || [], itemsKind: 'visual' }
+        }
+      } else last = { ...last, ai: '', items: visualState.items || [], itemsKind: 'visual' }
     }
+    if (goal === 'source') last = { ...last, items: await resolveResultLinks(last.items || [], cdp) }
     return buildLensReport(last, { goal })
   } finally {
     try { cdp?.close() } catch { /* ignore */ }
