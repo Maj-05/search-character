@@ -50,7 +50,9 @@ test('原图模式输出可点击的真实来源链接，未匹配时标明外�
   }, { goal: 'source' })
   assert.match(report, /未找到完全匹配；以下是外观匹配条目/)
   assert.match(report, /Danbooru post \| Danbooru\n   https:\/\/danbooru\.donmai\.us\/posts\/123/)
-  assert.match(report, /2\. Kemono post\n注意：/)
+  assert.match(report, /2\. Kemono post/)
+  assert.match(report, /注：部分条目的 Google 跳转页不直接返回网址/)
+  assert.match(report, /注意：完全匹配页/)
   assert.doesNotMatch(report, /google\.com\/goto/)
 })
 

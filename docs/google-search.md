@@ -5,7 +5,8 @@
 DSH 工具 `search_character_lens` 传 `image` 时，会由服务器本地启动无头 Edge/Chrome，打开 Google 首页的 Lens 上传入口，像正常网页一样上传图片并读取实际结果页。它**不依赖桌面解锁或 CUA**，也**不需要 Key**；默认 `goal: "character"` 返回 Lens 的 AI 概览、外观匹配条目和来源提醒，`goal: "source"` 会点开“完全匹配”页读结果。不传 `image` 时仍返回下面的手动网页辅助流程。
 
 - 浏览器路径自动探测 Edge/Chrome；可用 `SEARCH_CHARACTER_BROWSER` 或 `LENS_BROWSER_PATH` 指定。网络代理沿用 `HTTPS_PROXY` / `HTTP_PROXY`。
-- 只访问公开的 Google 首页与 Lens 结果页，不调用私有接口、不读账号密码、不导出 Cookie；每次调用使用临时浏览器配置并在结束后清理。
+- 只访问公开的 Google 首页与 Lens 结果页，不调用私有接口、不读账号密码、不导出 Cookie；每次调用使用临时浏览器配置并在结束后清理。浏览器保留自身沙箱，不传 `--no-sandbox`。
+- `goal: "source"` 会把结果里的 Google `/goto` 跳转解析成真实公开来源 URL 并附在标题下一行；部分 Google 跳转页要求浏览器执行 JS，解析不到真实 URL 的条目会保留标题并明确注明（不伪造链接）。没有完全匹配时回退展示外观匹配链接，并标明它们不是原图来源。
 - 实际 CLI 实测（2026-12-31，小蓝服务器，无头 Edge 159）：对白紫发红发卡表情包返回 Lens 的 AI 概览与外观匹配列表；对一张 pixiv 插画返回 AI 概览及 Danbooru / Virtual YouTuber Wiki 等“akugaki koa”候选条目；`goal=source` 对后者返回“找不到完全匹配的结果”。耗时约十几到二十几秒。AI 概览可能只描述画面或猜错，必须结合条目标题与来源核对；结果不等于已确认角色或原作者。
 - 自动路线要求本机有 Chrome/Edge、能访问 Google，且 Google 未返回人机验证页；遇到验证会明确失败，不绕过。图片支持 JPEG/PNG/WebP 等 `loadImage` 支持的格式。
 

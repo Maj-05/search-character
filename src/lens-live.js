@@ -18,7 +18,6 @@ import { loadImage } from './character-search.js'
 export const LENS_LIVE_URL = process.env.LENS_LIVE_URL || 'https://www.google.com/?olud=&hl=zh-CN'
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0 Safari/537.36'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-let gotoDebugBodies = 0
 
 export function findBrowserExecutable(env = process.env) {
   const override = env.SEARCH_CHARACTER_BROWSER || env.LENS_BROWSER_PATH
@@ -207,6 +206,8 @@ export function buildLensReport(captured, { goal = 'character' } = {}) {
         lines.push(`${i + 1}. ${String(label).replace(/\s+/g, ' ').slice(0, 180)}`)
         if (link) lines.push(`   ${link}`)
       })
+      const unresolved = items.some((x) => x && typeof x === 'object' && x.href && !x.url)
+      if (unresolved) lines.push('注：部分条目的 Google 跳转页不直接返回网址，真实 URL 没解析出来的只保留了标题。')
     }
     lines.push('注意：完全匹配页也只说明网页用了同一张图，仍需核对实际发布者；转载页不等于原作者。')
   } else {
@@ -240,7 +241,6 @@ function gotoViaProxy(urlStr, proxyStr, cookieHeader = '', timeoutMs = 7000) {
           tlsSocket.write(`GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nUser-Agent: ${USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nReferer: https://www.google.com/\r\n${cookie}Connection: close\r\n\r\n`)
         })
         let buf = ''
-        let debugScheduled = false
         tlsSocket.on('data', (chunk) => {
           buf += chunk.toString('latin1')
           if (buf.length > 20000) { tlsSocket.destroy(); finish(''); return }
@@ -255,21 +255,8 @@ function gotoViaProxy(urlStr, proxyStr, cookieHeader = '', timeoutMs = 7000) {
             if (process.env.LENS_DEBUG) console.error('[lens-live] goto', status[1], '=>', String(loc).slice(0, 150))
             finish(loc); tlsSocket.destroy()
           } else if (status && Number(status[1]) >= 200) {
-            if (process.env.LENS_DEBUG && !debugScheduled) {
-              debugScheduled = true
-              console.error('[lens-live] goto', status[1], '(no redirect)', (/\r\ntitle:\s*([^\r\n]+)/i.exec(head) || [])[1] || '')
-              if (gotoDebugBodies < 3) {
-                gotoDebugBodies += 1
-                setTimeout(() => {
-                  console.error('[lens-live] body', buf.slice(split + 4, split + 4 + 1200).replace(/\s+/g, ' '))
-                  finish(''); tlsSocket.destroy()
-                }, 900)
-              } else {
-                finish(''); tlsSocket.destroy()
-              }
-            } else if (!debugScheduled) {
-              finish(''); tlsSocket.destroy()
-            }
+            if (process.env.LENS_DEBUG) console.error('[lens-live] goto', status[1], '(JS/loading page, no Location)')
+            finish(''); tlsSocket.destroy()
           }
         })
         tlsSocket.on('error', () => finish(''))
@@ -316,35 +303,6 @@ async function resolveOneGoto(href, cookieHeader = '') {
   } catch { return '' }
 }
 
-async function resolveViaNewTab(cdp, href, timeoutMs = 8000) {
-  let targetId = ''
-  try {
-    const created = await cdp.send('Target.createTarget', { url: href })
-    targetId = created.targetId
-    if (!targetId) return ''
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      await sleep(350)
-      const tabs = await cdp.send('Target.getTargets')
-      const info = (tabs.targetInfos || []).find((t) => t.targetId === targetId)
-      if (!info) return ''
-      const url = info.url || ''
-      if (process.env.LENS_DEBUG) console.error('[lens-live] tab', href.slice(-14), '=>', url.slice(0, 130))
-      if (!url || /^about:blank/.test(url) || /\/goto\?url=/.test(url)) continue
-      if (/^chrome-error:/.test(url)) return ''
-      try {
-        const u = new URL(url)
-        if (!['http:', 'https:'].includes(u.protocol)) return ''
-        if (/(^|\.)google\.[a-z.]+$/i.test(u.hostname) || /(^|\.)gstatic\.com$/i.test(u.hostname)) continue
-        return u.href
-      } catch { continue }
-    }
-    return ''
-  } catch { return '' } finally {
-    if (targetId) { try { await cdp.send('Target.closeTarget', { targetId }) } catch { /* ignore */ } }
-  }
-}
-
 /**
  * Resolve Google's /goto redirect links to their real public destinations.
  * Prefers a plain redirect request (via the same proxy), without exporting
@@ -369,7 +327,6 @@ export async function resolveResultLinks(items, cdp = null) {
     while (queue.length) {
       const x = queue.shift()
       let real = await resolveOneGoto(x.href, cookieHeader)
-      if (!real && cdp) real = await resolveViaNewTab(cdp, x.href)
       if (real) resolved.set(x.href, real)
       await sleep(150)
     }
