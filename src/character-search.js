@@ -760,6 +760,17 @@ export function buildAdaptiveTiers(tags, counts = {}) {
   }))
 }
 
+function hasPostTag(post, tag) {
+  return String(post?.tags || '').split(/\s+/).includes(tag)
+}
+function isGroupPost(post) {
+  return String(post?.tags || '').split(/\s+/).some(tag =>
+    /^(?:multiple_(?:girls|boys)|(?:[2-9]|[1-9]\d+)(?:girls|boys))$/.test(tag))
+}
+function soloPosts(posts) {
+  return posts.filter(post => hasPostTag(post, 'solo') && !isGroupPost(post))
+}
+
 function aggregateTags(posts) {
   const freq = new Map()
   for (const post of posts) {
@@ -832,7 +843,11 @@ async function resolveCandidate(rawCandidate) {
 }
 
 async function verifyCandidate(tag, resolved, sampleLimit = 30) {
-  const posts = await safePosts([tag], sampleLimit)
+  const allPosts = await safePosts([tag], sampleLimit)
+  const singles = soloPosts(allPosts)
+  // Features on a neighboring character must not inflate a candidate score.
+  const useSolo = singles.length >= 10 && allPosts.some(isGroupPost)
+  const posts = useSolo ? singles : allPosts
   if (!posts.length) {
     return { tag, n: 0, coverage: 0, pct: {}, misses: [], partials: [], softStats: [], error: '标签存在但没取到作品样本' }
   }
@@ -872,6 +887,7 @@ async function verifyCandidate(tag, resolved, sampleLimit = 30) {
   return {
     tag,
     n,
+    soloOnly: useSolo,
     coverage: totalWeight > 0 ? hitWeight / totalWeight : 0,
     pct,
     misses,
@@ -890,6 +906,7 @@ function renderCandidate(candidate, index, source) {
   const coverage = pctText(candidate.coverage)
   const src = source === 'requested' ? '指定候选' : `标签库出现 ${candidate.count ?? '?'} 次`
   lines.push(`- ${label}：\`${decodeXml(candidate.tag)}\`（${src}｜特征覆盖率 ${coverage}，样本 ${candidate.n} 张角色图）`)
+  if (candidate.soloOnly) lines.push('  样本：优先采用单人作品，减少同框角色特征串扰。')
   const items = Object.entries(candidate.pct || {})
     .filter(([tag]) => !SOFT_TAGS.has(tag))
     .sort((a, b) => (weightOf(b[0]) - weightOf(a[0])) || (b[1] - a[1]))
@@ -1047,10 +1064,27 @@ async function runSearchCharacter({
   let discoveredCopyrights = []
   if (selected) {
     queryNotes.push(`【标签库反查】${selectedFromBroad ? '严格组合没命中，放宽为 ' : ''}${selected.name}（${selected.tags.join(' + ')}）命中 ${selected.posts.length} 张样本`)
-    const discovered = await discoverTagCandidates(selected.posts, new Set(valid), mode === 'deep')
+    let discoveryPosts = selected.posts
+    // Image searches normally concern a single cropped character. A group
+    // illustration can satisfy a combination using several different people.
+    // Prefer independent single-person references in that situation.
+    if (selected.posts.length >= 10 && selected.posts.filter(isGroupPost).length > selected.posts.length / 2) {
+      let singles = soloPosts(selected.posts)
+      if (singles.length < 10 && !requestScope.getStore()?.signal.aborted) {
+        try {
+          const focused = soloPosts(await safePosts([...selected.tags, 'solo'], mode === 'deep' ? 100 : 50))
+          if (focused.length > singles.length) singles = focused
+        } catch { /* retain genuine original evidence */ }
+      }
+      if (singles.length >= 3) {
+        discoveryPosts = singles
+        queryNotes.push(`【单人优先】原检索样本以多人合照为主，改用 ${singles.length} 张同特征单人作品发现候选，避免把不同人的特征拼在一起。`)
+      }
+    }
+    const discovered = await discoverTagCandidates(discoveryPosts, new Set(valid), mode === 'deep')
     discoveredCharacters = discovered.characters.slice(0, 6)
     discoveredCopyrights = discovered.copyrights.slice(0, 4)
-    if (discovered.skippedTail) queryNotes.push(`【候选发现】已确认角色标签覆盖 ${discovered.covered}/${selected.posts.length} 张检索样本，跳过低频尾部标签；不是穷尽候选，必要时用 deep 深查。`)
+    if (discovered.skippedTail) queryNotes.push(`【候选发现】已确认角色标签覆盖 ${discovered.covered}/${discoveryPosts.length} 张检索样本，跳过低频尾部标签；不是穷尽候选，必要时用 deep 深查。`)
   }
   lines.push(...queryNotes)
   if (discoveredCopyrights.length) {

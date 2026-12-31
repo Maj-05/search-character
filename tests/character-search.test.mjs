@@ -416,3 +416,27 @@ test('渐变发、挑染和螺旋卷区分，避免重复普通卷发', () => {
   assert.deepEqual(new Set(extractFeatureTags('渐变发、螺旋卷发、竖瞳',[])),new Set(['gradient_hair','drill_hair','slit_pupils']))
   assert.deepEqual(extractFeatureTags('挑染',[]),['streaked_hair'])
 })
+
+test('多人合照串扰时优先同特征单人样本，不让同框角色挤占候选',async t=>{
+  const traits=['drill_hair','gradient_hair','green_eyes','perf_solo_marker']
+  const hero='perf_solo_hero_(work)'
+  const wrong='perf_group_wrong_(work)'
+  const calls=[]
+  t.mock.method(globalThis,'fetch',async url=>{
+    const u=new URL(url)
+    const name=u.searchParams.get('name')
+    if(u.searchParams.get('s')==='tag') return new Response(`<tag name="${name}" type="${[hero,wrong].includes(name)?4:0}" count="200"/>`)
+    const q=u.searchParams.get('tags')
+    calls.push(q)
+    const singles=Array.from({length:12},()=>({tags:hero+' solo '+traits.join(' ')}))
+    const groups=Array.from({length:24},()=>({tags:wrong+' multiple_girls '+traits.join(' ')}))
+    return new Response(JSON.stringify(q===hero?[...singles,...groups.slice(0,18)]:q.includes(' solo')?singles:groups))
+  })
+  const out=await searchCharacter({tags:traits,mode:'character'})
+  assert.match(out,/单人优先/)
+  assert.match(out,/首选候选：`perf_solo_hero_\(work\)`/)
+  assert.match(out,/样本 12 张角色图/)
+  assert.match(out,/优先采用单人作品/)
+  assert.doesNotMatch(out,/perf_group_wrong/)
+  assert.equal(calls.length,3)
+})
