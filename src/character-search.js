@@ -42,6 +42,8 @@ class TtlCache {
     const entry = this.entries.get(key)
     if (!entry || entry.expires <= Date.now()) { this.entries.delete(key); return undefined }
     this.entries.delete(key); this.entries.set(key, entry)
+    const stats = requestScope.getStore()?.stats
+    if (stats) stats.cacheHits++
     return entry.value
   }
   set(key, value) {
@@ -60,6 +62,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const host = new URL(url).hostname
   if (ctx?.blockedHosts.has(host)) throw new Error('服务限流或拒绝，已停止该通道')
   const signal = scopeSignal(timeoutMs)
+  if (ctx?.stats) ctx.stats.requests++
   try {
     const res = await fetch(url, {
       ...options,
@@ -423,7 +426,9 @@ async function safePosts(rawTags, limit = 100) {
   if (trimmed.startsWith('<')) throw new Error('Safebooru 返回了验证页或错误页')
   let data
   try { data = JSON.parse(trimmed) } catch { throw new Error('Safebooru 返回格式异常') }
-  const posts = Array.isArray(data) ? data : []
+  // Only retain tag metadata; no thumbnails, file URLs or unrelated post fields.
+  const posts = Array.isArray(data) ? data.slice(0, Math.min(100, Math.max(1, limit)))
+    .filter(post => typeof post?.tags === 'string').map(post => ({ tags: post.tags })) : []
   postCache.set(key, posts)
   return posts
 }
@@ -696,7 +701,8 @@ export function buildTiers(tags) {
   const add = (name, list) => {
     const unique = [...new Set(list)]
     if (!unique.length) return
-    if (tiers.some((tier) => tier.tags.join('+') === unique.join('+'))) return
+    const key = [...unique].sort().join('+')
+    if (tiers.some((tier) => [...tier.tags].sort().join('+') === key)) return
     tiers.push({ name, tags: unique })
   }
   add('全部固定特征', nonSoft)
@@ -748,7 +754,7 @@ function aggregateTags(posts) {
 async function discoverTagCandidates(posts, resolvedSet, deep = false) {
   const freq = aggregateTags(posts)
   const possible = [...freq.entries()]
-    .filter(([tag, count]) => !resolvedSet.has(tag) && !GENERIC_STOP.has(tag) && count >= 1)
+    .filter(([tag, count]) => !resolvedSet.has(tag) && !GENERIC_STOP.has(tag) && !HARD_TAGS.has(tag) && !PRIMARY_TAGS.has(tag) && !DETAIL_TAGS.has(tag) && !SOFT_TAGS.has(tag) && count >= 1)
     .map(([tag, count]) => ({ tag, count, priority: count + (tag.includes('_(') ? 4 : 0) }))
     .sort((a, b) => b.priority - a.priority || b.count - a.count)
     .slice(0, 30)
@@ -760,12 +766,26 @@ async function discoverTagCandidates(posts, resolvedSet, deep = false) {
       return { ...item, info: { exists: false, type: 0 } }
     }
   })
-  const typed = await classify(possible.slice(0, 12))
+  // Reserve part of the first batch for qualified names (name_(work)).
+  // Frequent ordinary tags can otherwise crowd all likely character names out.
+  // Every candidate still needs a real character-type lookup.
+  const initial = [...new Map([...possible.filter(x => x.tag.includes('_(')).slice(0, 6), ...possible].map(x => [x.tag, x])).values()].slice(0, 12)
+  const initialTags = new Set(initial.map(x => x.tag))
+  const remainder = possible.filter(x => !initialTags.has(x.tag))
+  const typed = await classify(initial)
   const strong = typed.filter((i) => i.info?.exists && i.info.type === 4)
-  if ((deep || strong.length < 4) && !requestScope.getStore()?.signal.aborted) typed.push(...await classify(possible.slice(12)))
+  // Count distinct discovery samples, not summed tag frequencies: a post may
+  // contain multiple characters. Only stop early when the first confirmed
+  // characters cover almost all of a sufficiently large discovery sample.
+  const known = new Set(strong.map(i => i.tag))
+  const covered = posts.filter(post => String(post?.tags || '').split(/\s+/).some(t => known.has(t))).length
+  const sufficient = !deep && posts.length >= 10 && strong.length >= 2 && covered / posts.length >= 0.9
+  const skippedTail = sufficient && strong.length < 4 && remainder.length > 0
+  if ((deep || (strong.length < 4 && !sufficient)) && !requestScope.getStore()?.signal.aborted) typed.push(...await classify(remainder))
+  typed.sort((a,b) => b.priority - a.priority || b.count - a.count)
   const characters = typed.filter((i) => i.info?.exists && i.info.type === 4)
   const copyrights = typed.filter((i) => i.info?.exists && i.info.type === 3)
-  return { characters, copyrights }
+  return { characters, copyrights, skippedTail, covered }
 }
 
 async function resolveCandidate(rawCandidate) {
@@ -877,8 +897,11 @@ export async function searchCharacter(options = {}) {
   const defaultDuration = mode === 'deep' ? DEEP_BUDGET_MS : DEFAULT_BUDGET_MS
   const duration = Number.isFinite(options.budgetMs) ? Math.max(10, Math.min(defaultDuration, options.budgetMs)) : defaultDuration
   const timer = setTimeout(() => controller.abort(new Error('全局检索时间到')), duration)
+  const started = Date.now()
+  const stats = { requests: 0, cacheHits: 0 }
   try {
-    return await requestScope.run({ signal: controller.signal, controller, blockedHosts: new Set() }, () => runSearchCharacter({ ...options, mode }))
+    const result = await requestScope.run({ signal: controller.signal, controller, blockedHosts: new Set(), stats }, () => runSearchCharacter({ ...options, mode }))
+    return options.stats === true ? result + `\n【检索统计】外部请求 ${stats.requests} 次（含重试），缓存命中 ${stats.cacheHits} 次，耗时 ${Date.now() - started} ms；标签样本只读取元数据，不下载样本图片。` : result
   } finally {
     clearTimeout(timer)
     controller.abort()
@@ -959,30 +982,38 @@ async function runSearchCharacter({
   let queryNotes = []
   let selectedFromBroad = false
   if (valid.length && !requestScope.getStore()?.signal.aborted) {
-    const runTiers = (tiers) => Promise.all(tiers.map(async (tier) => {
-      try {
-        const posts = await safePosts(tier.tags, mode === 'deep' ? 100 : 50)
-        return { ...tier, posts }
-      } catch (error) {
-        return { ...tier, posts: [], error: error?.message || String(error) }
+    const tried = []
+    const seenQueries = new Set()
+    const runTiers = async (tiers) => {
+      let sparse = null
+      for (const tier of tiers) {
+        const scope = requestScope.getStore()
+        if (scope?.signal.aborted || scope?.blockedHosts.has(new URL(SAFE_API).hostname)) break
+        const key = [...tier.tags].sort().join('+')
+        if (seenQueries.has(key)) continue
+        seenQueries.add(key)
+        let result
+        try {
+          result = { ...tier, posts: await safePosts(tier.tags, mode === 'deep' ? 100 : 50) }
+        } catch (error) {
+          result = { ...tier, posts: [], error: error?.message || String(error) }
+        }
+        tried.push(result)
+        if (result.posts.length >= 3) return result
+        if (!sparse && result.posts.length) sparse = result
       }
-    }))
-    const tiers = buildTiers(valid).slice(0, 3)
-    const tierResults = await runTiers(tiers)
-    selected = tierResults.find((r) => r.posts.length >= 3) || tierResults.find((r) => r.posts.length >= 1) || null
-    let broadTried = []
+      return sparse
+    }
+    selected = await runTiers(buildTiers(valid).slice(0, 3))
     if (!selected && !requestScope.getStore()?.signal.aborted) {
-      broadTried = buildBroadTiers(valid)
-      if (broadTried.length) {
-        const broadResults = await runTiers(broadTried)
-        selected = broadResults.find((r) => r.posts.length >= 3) || broadResults.find((r) => r.posts.length >= 1) || null
-        if (selected) selectedFromBroad = true
-      }
+      selected = await runTiers(buildBroadTiers(valid))
+      if (selected) selectedFromBroad = true
     }
     if (!selected) {
-      const allTried = [...tiers, ...broadTried]
-      const firstError = [...tierResults].find((r) => r.error)?.error
-      queryNotes = [`【标签库反查】按 ${allTried.map((t) => t.tags.join('+')).join(' / ')} 都没搜到作品${firstError ? `（${firstError}）` : ''}。`]
+      const firstError = tried.find(r => r.error)?.error
+      const scope = requestScope.getStore()
+      const incomplete = !!firstError || scope?.signal.aborted || scope?.blockedHosts.has(new URL(SAFE_API).hostname)
+      queryNotes = [`【标签库反查】${incomplete ? '部分检索未完成' : '已查询的组合无命中'}：${tried.map(t => t.tags.join('+')).join(' / ') || '无已完成的查询'}${firstError ? `（${firstError}）` : ''}。`]
     }
   }
 
@@ -993,6 +1024,7 @@ async function runSearchCharacter({
     const discovered = await discoverTagCandidates(selected.posts, new Set(valid), mode === 'deep')
     discoveredCharacters = discovered.characters.slice(0, 6)
     discoveredCopyrights = discovered.copyrights.slice(0, 4)
+    if (discovered.skippedTail) queryNotes.push(`【候选发现】已确认角色标签覆盖 ${discovered.covered}/${selected.posts.length} 张检索样本，跳过低频尾部标签；不是穷尽候选，必要时用 deep 深查。`)
   }
   lines.push(...queryNotes)
   if (discoveredCopyrights.length) {

@@ -15,6 +15,7 @@ const HELP = `search-character — 二次元角色识别 / 通用搜图
   -c, --candidate <名字|tag>      候选角色名或标准角色标签，单独做逐项核对
   -n, --numres <1-10>             SauceNAO 返回条数，默认 5
   --mode <auto|source|character|deep>  自动、仅图源、仅认角色、深度
+  --stats                         输出耗时、实际请求和缓存命中次数
   -h, --help                      显示本帮助
 
 示例：
@@ -31,7 +32,7 @@ function fail(message) {
 }
 
 function parseArgs(argv) {
-  const options = { image: '', features: '', tags: [], uncertainTags: [], candidate: '', numres: 5, mode: 'auto', help: false }
+  const options = { image: '', features: '', tags: [], uncertainTags: [], candidate: '', numres: 5, mode: 'auto', help: false, stats: false }
   const positionals = []
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -40,6 +41,7 @@ function parseArgs(argv) {
       return argv[++i]
     }
     if (arg === '-h' || arg === '--help') options.help = true
+    else if (arg === '--stats') options.stats = true
     else if (arg === '-i' || arg === '--image') options.image = next()
     else if (arg === '-f' || arg === '--features') options.features = next()
     else if (arg === '-c' || arg === '--candidate') options.candidate = next()
@@ -89,6 +91,7 @@ try {
     candidate: options.candidate,
     numres: options.numres,
     mode: options.mode,
+    stats: options.stats,
   })
   console.log(result)
 } catch (error) {

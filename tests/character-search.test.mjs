@@ -274,3 +274,95 @@ test('纯特征搜索不上传图、不查询不确定瞳色，正常解析转�
   assert.ok(ordered.includes(encoded))
   assert.doesNotMatch(out, /&#039;/)
 })
+
+test('严格组合已达到样本门槛，跳过宽松查询及已知通用特征类型；重复检索命中缓存', async (t) => {
+  const calls = []
+  const tags = ['horse_ears', 'brown_hair', 'twin_braids', 'perf_fixed_marker']
+  const hero = 'perf_hero_(example)'
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(url)
+    assert.equal(u.hostname, 'safebooru.org')
+    calls.push({type:u.searchParams.get('s'), name:u.searchParams.get('name'), tags:u.searchParams.get('tags')})
+    if (u.searchParams.get('s') === 'tag') {
+      const name = u.searchParams.get('name')
+      return new Response(`<tag name="${name}" type="${name === hero ? 4 : 0}" count="50"/>`)
+    }
+    const records = Array.from({length:20}, () => ({tags: hero+' '+tags.join(' ')+' long_hair halo violet_eyes hime_cut', file_url:'https://example.invalid/not-downloaded.jpg'}))
+    return new Response(JSON.stringify(records))
+  })
+  const first = await searchCharacter({tags, mode:'character', stats:true})
+  assert.match(first, /首选候选：`perf_hero_\(example\)`/)
+  const queries = calls.filter(c => c.type==='post')
+  assert.equal(queries.length,2) // strict discovery + independent verification
+  assert.equal(queries[0].tags,tags.join(' '))
+  assert.equal(queries[1].tags,hero)
+  assert.equal(calls.some(c => ['long_hair','halo','violet_eyes','hime_cut'].includes(c.name)),false)
+  assert.match(first, new RegExp('外部请求 '+calls.length+' 次'))
+  const before = calls.length
+  const second = await searchCharacter({tags, mode:'character', stats:true})
+  assert.equal(calls.length,before)
+  assert.match(second,/外部请求 0 次/)
+  assert.match(second,/缓存命中 [1-9]\d* 次/)
+})
+
+test('严格组合只有1条时继续至下一层，找到3条即停止；保留稀疏结果和真实异常提示', async (t) => {
+  const queries = []
+  const tags=['fox_ears','orange_hair','perf_sparse_detail']
+  const hero='perf_sparse_(example)'
+  t.mock.method(globalThis,'fetch',async url=>{
+    const u=new URL(url)
+    const name=u.searchParams.get('name')
+    if(u.searchParams.get('s')==='tag') return new Response(`<tag name="${name}" type="${name===hero?4:0}" count="20"/>`)
+    const q=u.searchParams.get('tags')
+    queries.push(q)
+    const n=q===tags.join(' ')?1:q===hero?20:3
+    return new Response(JSON.stringify(Array.from({length:n},()=>({tags:hero+' '+tags.join(' ')}))))
+  })
+  const result=await searchCharacter({tags,mode:'character',stats:true})
+  assert.match(result,/硬特征\+发色瞳色/)
+  assert.deepEqual(queries,[tags.join(' '),'fox_ears orange_hair',hero])
+})
+
+test('高覆盖的初批候选跳过低频标签尾部，deep 仍完整分类', async (t) => {
+  const names = ['perf_cover_hero_(work)','perf_cover_alt_(work)']
+  const distinct = ['rabbit_ears','grey_hair','perf_cover_marker']
+  const remoteNames=[]
+  const rows = Array.from({length:20}, (_,i)=>({tags: names[i<17?0:1]+' '+distinct.join(' ')+' '+Array.from({length:18},(_,j)=>'perf_extra_'+j+'_'+i).join(' ')}))
+  t.mock.method(globalThis,'fetch',async url=>{
+    const u=new URL(url)
+    if(u.searchParams.get('s')==='tag'){
+      const name=u.searchParams.get('name')
+      remoteNames.push(name)
+      return new Response(`<tag name="${name}" type="${names.includes(name)?4:0}" count="20"/>`)
+    }
+    return new Response(JSON.stringify(rows))
+  })
+  const first=await searchCharacter({tags:distinct,mode:'character',stats:true})
+  assert.match(first,/覆盖 20\/20 张检索样本，跳过低频尾部标签/)
+  const count=remoteNames.filter(n=>n.startsWith('perf_extra')).length
+  assert.equal(count,10)
+  const later=await searchCharacter({tags:distinct,mode:'deep',stats:true})
+  assert.doesNotMatch(later,/跳过低频尾部标签/)
+  assert.ok(remoteNames.filter(n=>n.startsWith('perf_extra')).length>count)
+})
+
+test('高频普通标签不挤掉带作品限定的角色标签', async (t) => {
+  const tags=['dog_ears','pink_hair','perf_priority_marker']
+  const names=['perf_priority_main_(work)','perf_priority_alt_(work)']
+  const distractors=Array.from({length:18},(_,n)=>'perf_priority_noise_'+n)
+  const rows=Array.from({length:20},(_,i)=>({tags:[names[i<11?0:1],...tags,...distractors].join(' ')}))
+  const queried=[]
+  t.mock.method(globalThis,'fetch',async url=>{
+    const u=new URL(url)
+    if(u.searchParams.get('s')==='tag'){
+      const name=u.searchParams.get('name')
+      queried.push(name)
+      return new Response(`<tag name="${name}" type="${names.includes(name)?4:0}" count="20"/>`)
+    }
+    return new Response(JSON.stringify(rows))
+  })
+  const out=await searchCharacter({tags,mode:'character'})
+  assert.match(out,/覆盖 20\/20 张检索样本/)
+  assert.ok(queried.includes(names[0])&&queried.includes(names[1]))
+  assert.ok(queried.filter(n=>n.startsWith('perf_priority_noise_')).length<18)
+})
