@@ -4,6 +4,7 @@ import {
   buildBroadTiers,
   buildTiers,
   extractFeatureTags,
+  splitFeatureEvidence,
   parseSauceHtml,
   parseSauceJson,
   strongSourceLead,
@@ -233,4 +234,43 @@ test('候选作品接口偶发 404 会重试，不把真实候选当成 0 样本
   assert.match(out, /首选候选：`retry_char_404`/)
   assert.match(out, /样本 12 张角色图/)
   assert.doesNotMatch(out, /核对失败/)
+})
+
+
+test('不确定特征独立保留，不把双麻花辫当成两个独立硬线索', () => {
+  const x = splitFeatureEvidence('深棕色长发、白色挑染、马耳、双麻花辫、紫蓝色瞳孔、疑似紫眼', ['purple_eyes'], ['violet_eyes'])
+  assert.deepEqual(new Set(x.fixed), new Set(['brown_hair','long_hair','streaked_hair','horse_ears','twin_braids']))
+  assert.ok(x.uncertain.includes('blue_eyes'))
+  assert.ok(x.uncertain.includes('violet_eyes'))
+  assert.ok(!x.fixed.includes('purple_eyes'))
+  assert.ok(!x.fixed.includes('braids'))
+  const certain = splitFeatureEvidence('紫眼、红发', [], [])
+  assert.deepEqual(new Set(certain.fixed), new Set(['red_hair','violet_eyes']))
+})
+
+test('纯特征搜索不上传图、不查询不确定瞳色，正常解析转义撇号并保留排名', async (t) => {
+  const ordered = []
+  const candidate = "test_hero's_name_(work)"
+  const encoded = "test_hero&#039;s_name_(work)"
+  const features = ['horse_ears','brown_hair','streaked_hair','twin_braids','long_hair']
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(url)
+    assert.equal(u.hostname, 'safebooru.org')
+    if (u.searchParams.get('s') === 'tag') {
+      const tag = u.searchParams.get('name')
+      assert.notEqual(tag, 'purple_eyes')
+      return new Response('<tags><tag name="' + (tag === encoded ? encoded : tag) + '" type="' + (tag === encoded ? 4 : 0) + '" count="50"/></tags>')
+    }
+    const tags = u.searchParams.get('tags')
+    ordered.push(tags)
+    assert.doesNotMatch(tags, /purple_eyes|violet_eyes/)
+    const posts = Array.from({length: 20}, (_, i) => ({ id: i, tags: encoded + ' ' + features.join(' ') }))
+    return new Response(JSON.stringify(posts))
+  })
+  const out = await searchCharacter({mode:'character',image:'not-uploaded', tags:[...features,'purple_eyes'], uncertainTags:['purple_eyes']})
+  assert.match(out, /【不确定特征】purple_eyes/)
+  assert.match(out, /首选候选：`test_hero's_name_\(work\)`/)
+  assert.match(out, /特征覆盖率 100%/)
+  assert.ok(ordered.includes(encoded))
+  assert.doesNotMatch(out, /&#039;/)
 })

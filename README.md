@@ -14,6 +14,7 @@
 - 无明确角色核对参数时，高相似 Pixiv 作品链接可以提前返回；原图来源线索不等于已确认角色身份。
 - 标签类型先分批查询，候选先取 30 张样本并有限并行；深度模式才为领先候选追加至 100 张。进程内有 TTL 和容量上限的哈希/标签/作品元数据缓存，不缓存上传图片字节。
 - Safebooru 偶发 404（标签或作品接口）会短暂重试；403/429 则立即熔断，不重试、不换账号绕过。
+- 不确定的瞳色、模糊特征用 `uncertainTags`（CLI `--uncertain-tags`）或独立中文短句「可能紫眼」：仅作为提示，不参与过滤、覆盖率或冲突判断。双麻花辫优先用具体标签，角色标签中的转义撇号会正常解析。
 - 尚未集成独立视觉向量库或视觉重排，仍然依赖调用方提取特征；准确率和真实网络延迟需要用标注图片实测，不用模拟结果冒充真实测速。
 
 ## 它怎么工作
@@ -48,6 +49,12 @@ node bin/search-character.mjs \
 node bin/search-character.mjs --features "银色长发、蓝眼、黑色恶魔角、白翼" --tags halo,long_hair
 ```
 
+只认角色、不上传图片，模糊瞳色不参与过滤：
+
+```bash
+node bin/search-character.mjs --mode character --tags horse_ears,brown_hair,streaked_hair,twin_braids,long_hair --uncertain-tags purple_eyes
+```
+
 完整选项：
 
 | 选项 | 说明 |
@@ -55,6 +62,7 @@ node bin/search-character.mjs --features "银色长发、蓝眼、黑色恶魔�
 | `-i, --image <路径\|URL\|data URL>` | 要查的图；本地路径、`http(s)` 链接、`data:image/...` 均可 |
 | `-f, --features <文本>` | 固定特征，中文描述或英文标签均可 |
 | `-t, --tags <tag1,tag2>` | 显式 Booru 标签，可重复、逗号分隔 |
+| `--uncertain-tags <tag1,tag2>` | 不确定标签，仅备注；优先于重复的确定标签 |
 | `-c, --candidate <名字\|tag>` | 候选角色名或标准角色标签，单独核对 |
 | `-n, --numres <1-10>` | SauceNAO 返回条数，默认 5 |
 | `--mode <auto\|source\|character\|deep>` | 搜索路线 |

@@ -29,12 +29,13 @@ export function apply(ctx) {
       type: 'object',
       properties: {
         image: str('要查的图：本地图片路径、http/https 链接或 data URL；不传则只做标签反查'),
-        features: str('从图里看到的固定特征（中文描述或英文标签），如「银白长发、蓝眼、黑色龙角、蓝内侧蝠翼、长龙尾、圣诞帽」。优先写抗换装的角/翼/尾/耳/异色瞳/挑染/固定配饰，忽略背景；圣诞帽、丝带等换装项可写但只作参考'),
+        features: str('从图里看到的固定特征（中文描述或英文标签），如「银白长发、蓝眼、黑色龙角、蓝内侧蝠翼、长龙尾、圣诞帽」。优先写抗换装的角/翼/尾/耳/异色瞳/挑染/固定配饰，忽略背景；模糊瞳色或犹豫的特征单独用 uncertainTags，勿作为确定标签；圣诞帽、丝带等换装项可写但只作参考'),
         tags: {
           type: 'array',
           items: { type: 'string' },
           description: '显式 Safebooru/Danbooru 标签数组（如 ["dragon_horns","white_hair","blue_eyes"]）；与 features 合并',
         },
+        uncertainTags: { type: 'array', items: { type: 'string' }, description: '不确定标签（如模糊的瞳色），仅备注，不参与查询、覆盖率或冲突；与固定标签重复时以不确定为准' },
         candidate: str('已想到的候选角色名或标准标签（如 "hina_(blue_archive)" / "空崎日奈"）；传入后会单独拉该角色的作品逐项核对特征'),
         numres: num('SauceNAO 返回条数，默认 5'),
         mode: { type: 'string', enum: ['auto', 'source', 'character', 'deep'], description: 'auto 默认；source 只找原图来源；character 只做角色标签核对；deep 深度核对。找图源不等于认出角色。' },
