@@ -38,6 +38,22 @@ test('空页面不会伪装成已识别', () => {
   assert.doesNotMatch(report, /AI 概览：/)
 })
 
+test('原图模式输出可点击的真实来源链接，未匹配时标明外观匹配', () => {
+  const report = buildLensReport({
+    text: '搜索结果 完全匹配 找不到完全匹配的结果 这可能意味着该图片是独一无二的，或者尚未大范围共享。 外观匹配 以下网页包含相似图片，但相似不等于同一张原图，也不能直接当作原作者或原始发布页。',
+    ai: '',
+    items: [
+      { text: 'Danbooru post | Danbooru', href: 'https://www.google.com/goto?url=opaque', url: 'https://danbooru.donmai.us/posts/123' },
+      { text: 'Kemono post', href: 'https://www.google.com/goto?url=opaque2' },
+    ],
+    itemsKind: 'visual',
+  }, { goal: 'source' })
+  assert.match(report, /未找到完全匹配；以下是外观匹配条目/)
+  assert.match(report, /Danbooru post \| Danbooru\n   https:\/\/danbooru\.donmai\.us\/posts\/123/)
+  assert.match(report, /2\. Kemono post\n注意：/)
+  assert.doesNotMatch(report, /google\.com\/goto/)
+})
+
 test('浏览器路径支持环境变量覆盖并忽略不存在的路径', () => {
   const missing = path.join(os.tmpdir(), `sc-lens-missing-${process.pid}`)
   assert.equal(findBrowserExecutable({ SEARCH_CHARACTER_BROWSER: missing }), '')
