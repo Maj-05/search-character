@@ -140,7 +140,7 @@ function resolveLocalImage(raw) {
   return ''
 }
 
-async function loadImage(input) {
+export async function loadImage(input) {
   const raw = stripQuotes(input)
   if (!raw) throw new Error('没有给图片')
 

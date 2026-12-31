@@ -139,6 +139,10 @@ node --test
 
 测试覆盖中文特征映射、软/硬特征归类、查询分层、宽松组合与 SauceNAO HTML 解析；不联网。
 
+## Google Lens 免 Key 辅助、Google / Gemini 可选 API
+
+[Google Lens 自动实搜、网页辅助与 Gemini 识图配置](./docs/google-search.md)：`search_character_lens` 传 `image` 时由本机无头 Edge/Chrome 实际打开 Lens 上传并读取结果（无需 Key、不依赖解锁桌面）；不传 `image` 时只返回手动网页辅助流程。可选独立 Google Vision / Gemini API 需配置 Key；不影响默认搜图。
+
 ## 许可
 
 MIT。SauceNAO 与 Safebooru 是各自所有者的服务，本项目与它们没有关联；使用时请遵守它们的服务条款与频率限制。

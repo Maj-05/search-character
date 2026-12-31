@@ -5,8 +5,10 @@
  *   import { searchCharacter } from 'search-character'
  */
 import { searchCharacter } from './src/character-search.js'
+import { searchCharacterGoogle } from './src/google-evidence.js'
+import { searchCharacterLens } from './src/lens-assist.js'
 
-export { searchCharacter }
+export { searchCharacter, searchCharacterGoogle, searchCharacterLens }
 
 export const name = 'search-character'
 export const inject = ['tools']
@@ -44,4 +46,32 @@ export function apply(ctx) {
     execute: async (args) => searchCharacter(args),
   }
   ctx.effect(() => ctx.tools.register(def), 'search-character')
+  ctx.effect(() => ctx.tools.register({
+    name: 'search_character_google',
+    description: '用户明确允许将图片发给 Google 时调用。Google Vision 搜索原图来源线索，Gemini 阅读图片提名角色，Safebooru 核对标签。需要对应环境变量，可能计费；不要自动对所有群图片调用。',
+    parameters: { type: 'object', required: ['image','provider'], additionalProperties: false, properties: {
+      image: str('用户指定、允许外传检索的图片或附件路径'),
+      provider: { type: 'string', enum: ['vision','gemini','both'], description: 'vision 仅Google图像匹配；gemini 仅角色识别；both 并行' },
+      verify: { type: 'boolean', description: 'Gemini给出标签后进行Safebooru核对，默认true' },
+    } },
+    output: textOutput,
+    execute: async (args) => searchCharacterGoogle(args),
+  }), 'search-character-google')
+  ctx.effect(() => ctx.tools.register({
+    name: 'search_character_lens',
+    description: '优先用于用户要求认二次元角色、截图或换装图。传 image 会直接用服务器本地的无头 Chrome/Edge 打开 Google Lens 上传并返回真实结果（无需 Key、无需解锁桌面）；只需认角色时默认 goal=character，看 AI 概览和外观匹配；要找原图传 goal=source 查完全匹配。不传 image 时只返回网页辅助操作流程。若自动检索失败会明确说明，不会假报成功。',
+    parameters: { type: 'object', additionalProperties: false, properties: {
+      image: str('要查的图片：本地图片路径（聊天附件规范化副本）、http/https 链接或 data URL；传了就会自动用无头浏览器实搜 Google Lens'),
+      goal: {type:'string',enum:['character','source'],description:'默认 character，只认角色；source 才要求找原图'},
+      browserStatus: {type:'string',enum:['pending','observed','no_match','unavailable'],description:'实际网页搜索状态；默认 pending，不能在未搜时标 observed'},
+      characterName: str('Lens 实际观察到的角色名称，支持中文或其他语言'),
+      work: str('实际观察到的所属作品'),
+      referenceUrl: str('公开官方或可信角色资料链接，不能当作原图'),
+      sourceUrl: str('仅确认图源线索时填写真实公开页面；不要传 Google 搜索、中转或内部会话 URL'),
+      matchType: { type: 'string', enum: ['exact','partial','similar','unknown'] },
+      candidate: str('物料、原图或搜索提供的角色候选标签'),
+      features: str('实际看见的特征'), tags: {type:'array',items:{type:'string'}},
+      verify: {type:'boolean',description:'额外标签核对；认角色模式默认 false，原图/旧调用方式仍默认保留旧核对行为'},
+    } }, output: textOutput, execute: async (args) => searchCharacterLens(args),
+  }), 'search-character-lens')
 }
